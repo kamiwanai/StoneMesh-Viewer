@@ -29,7 +29,10 @@ pub fn load(data: &[u8], parent: &std::path::Path) -> Result<Model, String> {
     let text = String::from_utf8_lossy(data);
     let mut builder = Builder::new();
     let mut logical = String::new();
-    for raw in text.lines() {
+    for (i, raw) in text.lines().enumerate() {
+        if i % 2048 == 0 {
+            checkpoint()?;
+        }
         let trimmed = raw.trim_end();
         if let Some(continued) = trimmed.strip_suffix('\\') {
             logical.push_str(continued);

@@ -331,6 +331,9 @@ fn emit_node(builder: &mut Builder<'_>, node: &Node, mesh: &Mesh) {
     let mut tri_cursor = 0usize;
 
     for (face_index, face) in mesh.faces().iter().enumerate() {
+        if face_index % 4096 == 0 && model::checkpoint().is_err() {
+            return;
+        }
         let tri_count = (face.count as usize).saturating_sub(2);
         let key = face_material(builder.scene, node, mesh, face_index).unwrap_or(default_key);
         for _ in 0..tri_count {
@@ -372,6 +375,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
             Err(e)
         })
         .map_err(|e| e.to_string())?;
+    model::checkpoint()?;
     let (faces, triangles, quads) = count_polygons(&scene);
     let mut builder = Builder::new(&scene, parent);
     for node in scene.nodes() {
@@ -382,6 +386,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
             continue;
         };
         emit_node(&mut builder, node, mesh);
+        model::checkpoint()?;
         if builder.full() {
             break;
         }

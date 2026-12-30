@@ -17,6 +17,9 @@ use windows::Win32::{
 };
 pub const DONE: u32 = WM_APP + 10;
 const BUDGET: usize = 512 << 20;
+// One active selection, a spare for a jump during parsing, and two neighbors.
+const FOREGROUND: usize = 2;
+const WORKERS: usize = FOREGROUND + 2;
 pub type Loaded = Result<Scene, String>;
 fn natural(mut a: &str, mut b: &str) -> Ordering {
     while !a.is_empty() && !b.is_empty() {
@@ -120,7 +123,7 @@ impl Library {
     pub fn new(device: &ID3D11Device, window: HWND) -> Self {
         let (tx, rx) = mpsc::channel();
         let mut workers = vec![];
-        for worker in 0..3 {
+        for worker in 0..WORKERS {
             let (request, receive) = mpsc::channel::<Task>();
             let (d, send, h) = (device.clone(), tx.clone(), window.0 as usize);
             std::thread::Builder::new()
@@ -130,19 +133,22 @@ impl Library {
                     while let Ok(task) = receive.recv() {
                         let start = Instant::now();
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            let stale = || task.cancel.load(Relaxed);
-                            let mut m = parse(&task.path)?;
-                            if stale() {
-                                return Err("Отменено".into());
-                            }
-                            let fit = graphics::normalize(&mut m)?;
-                            let preview = graphics::preview(&m, fit);
-                            let scene = if task.full && !stale() {
-                                Some(graphics::upload(&d, m, fit, stale)?)
-                            } else {
-                                None
-                            };
-                            Ok((scene, preview))
+                            model::with_cancel(task.cancel.clone(), || {
+                                let stale = || task.cancel.load(Relaxed);
+                                let mut m = parse(&task.path)?;
+                                if stale() {
+                                    return Err("Отменено".into());
+                                }
+                                let fit = graphics::normalize(&mut m)?;
+                                model::checkpoint()?;
+                                let preview = graphics::preview(&m, fit);
+                                let scene = if task.full && !stale() {
+                                    Some(graphics::upload(&d, m, fit, stale)?)
+                                } else {
+                                    None
+                                };
+                                Ok((scene, preview))
+                            })
                         }))
                         .unwrap_or_else(|_| Err("Ошибка разбора модели".into()));
                         let ms = start.elapsed().as_secs_f64() * 1000.;
@@ -186,6 +192,7 @@ impl Library {
                 c.store(true, Relaxed)
             }
         }
+        self.priority.clear();
         self.files = files;
         self.cache.clear();
         self.thumbs.clear();
@@ -203,32 +210,51 @@ impl Library {
         if n == 0 {
             return;
         }
-        let mut wanted = vec![];
-        for offset in [0, 1, -1, 2, 3, -2, 4, 5, -3, 6, 7, -4] {
+        let mut wanted = Vec::with_capacity(13);
+        for offset in [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6] {
             let i = (current as isize + dir * offset).rem_euclid(n as isize) as usize;
             if !wanted.contains(&i) {
                 wanted.push(i)
             }
         }
+        let near = &wanted[..wanted.len().min(3)];
+        let jumped = self.priority.first().is_some_and(|old| !near.contains(old));
         if self.cache.contains_key(&current) {
             self.lru.retain(|i| *i != current);
             self.lru.push_back(current);
         }
+        // Keep any full load promoted to current/neighbor, but drop stale work on jumps.
         for w in &self.workers {
             if let Some((i, full, c)) = &w.busy {
-                if !wanted.contains(i) && (*full || !visible.contains(i)) {
+                let keep = if *full {
+                    near.contains(i) || (!jumped && wanted.contains(i))
+                } else {
+                    !near.contains(i) && visible.contains(i) && !jumped
+                };
+                if !keep {
                     c.store(true, Relaxed)
                 }
             }
         }
-        for i in wanted.iter().copied() {
+        for &i in near {
             if !self.cache.contains_key(&i) {
                 self.queue.push_back((i, true))
             }
         }
-        for i in visible.take_while(|i| *i < n) {
-            if !self.thumbs.contains_key(&i) && !self.queue.contains(&(i, true)) {
-                self.queue.push_back((i, false))
+        // Build visible previews before speculative full loads. If a visible model
+        // is also in the prefetch range, decode it only once.
+        let mut strip: Vec<_> = visible
+            .take_while(|i| *i < n)
+            .filter(|i| !self.thumbs.contains_key(i) && !near.contains(i))
+            .collect();
+        strip.sort_by_key(|i| (i.abs_diff(current), (*i > current) != (dir > 0)));
+        for i in strip {
+            self.queue
+                .push_back((i, wanted.contains(&i) && !self.cache.contains_key(&i)));
+        }
+        for &i in wanted.iter().skip(near.len()) {
+            if !self.cache.contains_key(&i) && !self.queue.contains(&(i, true)) {
+                self.queue.push_back((i, true));
             }
         }
         self.priority = wanted;
@@ -238,21 +264,35 @@ impl Library {
         self.queue.is_empty() && self.workers.iter().all(|w| w.busy.is_none())
     }
     fn dispatch(&mut self) {
+        let Some(&current) = self.priority.first() else {
+            return;
+        };
         self.queue.retain(|(i, f)| {
-            !self
-                .workers
-                .iter()
-                .any(|w| matches!(&w.busy,Some((j,full,c)) if i==j&&(*full||!*f)&&!c.load(Relaxed)))
+            !self.workers.iter().any(
+                |w| matches!(&w.busy,Some((j,full,c)) if i==j && (*full||!*f) && !c.load(Relaxed)),
+            )
         });
-        for w in &mut self.workers {
+        let missing = !self.cache.contains_key(&current);
+        for (slot, w) in self.workers.iter_mut().enumerate() {
             if w.busy.is_some() {
                 continue;
             }
-            let Some((idx, full)) = self.queue.pop_front() else {
+            let Some(&(idx, full)) = self.queue.front() else {
                 break;
             };
+            let selected = idx == current && full;
+            if !selected && slot < FOREGROUND {
+                continue;
+            }
+            if missing && !self.priority.iter().take(3).any(|&i| i == idx) {
+                break;
+            }
+            self.queue.pop_front();
             let cancel = Arc::new(AtomicBool::new(false));
             w.busy = Some((idx, full, cancel.clone()));
+            if std::env::var_os("QUICKMESH_TRACE").is_some() {
+                eprintln!("dispatch {current} {idx} {full} {slot}");
+            }
             let _ = w.tx.send(Task {
                 idx,
                 path: self.files[idx].clone(),
@@ -322,5 +362,94 @@ mod tests {
         let mut v = ["дом20", "дом001", "дом1", "дом2", "дом10"];
         v.sort_by(|a, b| natural(a, b));
         assert_eq!(v, ["дом1", "дом001", "дом2", "дом10", "дом20"]);
+    }
+
+    // Hold each dispatched task until the test explicitly releases it.
+    fn harness() -> (Library, Vec<mpsc::Receiver<Task>>, mpsc::Sender<Completion>) {
+        let (send, rx) = mpsc::channel();
+        let mut workers = vec![];
+        let mut inbox = vec![];
+        for _ in 0..WORKERS {
+            let (tx, r) = mpsc::channel();
+            workers.push(Worker { tx, busy: None });
+            inbox.push(r);
+        }
+        let lib = Library {
+            workers,
+            rx,
+            queue: Default::default(),
+            files: (0..40).map(|i| PathBuf::from(format!("{i}.obj"))).collect(),
+            cache: Default::default(),
+            lru: Default::default(),
+            priority: vec![],
+            bytes: 0,
+            thumbs: Default::default(),
+            thumb_order: Default::default(),
+        };
+        (lib, inbox, send)
+    }
+    fn take(inbox: &[mpsc::Receiver<Task>]) -> Vec<(usize, Task)> {
+        inbox
+            .iter()
+            .enumerate()
+            .filter_map(|(id, r)| r.try_recv().ok().map(|t| (id, t)))
+            .collect()
+    }
+    #[test]
+    fn jump_starts_before_any_old_job_finishes() {
+        let (mut lib, inbox, send) = harness();
+        lib.plan(0, 1, 0..16);
+        let old = take(&inbox);
+        lib.plan(9, 1, 0..16);
+        let now = take(&inbox);
+        assert!(
+            now.iter().any(|(_, t)| t.full && t.idx == 9),
+            "selected model is blocked by old work"
+        );
+        assert!(old.iter().all(|(_, t)| t.cancel.load(Relaxed)));
+        for (worker, task) in old {
+            send.send(Completion {
+                worker,
+                task,
+                result: Err("obsolete".into()),
+                ms: 0.,
+            })
+            .unwrap();
+        }
+        assert!(lib.accept(9).is_empty());
+        let next = take(&inbox);
+        let mut indices: Vec<_> = next
+            .iter()
+            .map(|(_, t)| {
+                assert!(t.full);
+                t.idx
+            })
+            .collect();
+        indices.sort();
+        assert_eq!(indices, [8, 10]);
+        assert!(lib.get(0).is_none());
+    }
+    #[test]
+    fn nearest_pair_then_visible_before_offscreen() {
+        let (mut lib, inbox, _) = harness();
+        lib.cache.insert(9, Err("cached".into()));
+        lib.plan(9, -1, 22..27);
+        let jobs = take(&inbox);
+        let indices: Vec<_> = jobs.iter().map(|(_, t)| t.idx).collect();
+        assert_eq!(indices, [8, 10]);
+        assert_eq!(lib.queue.front(), Some(&(22, false)));
+        assert_eq!(&lib.priority[..7], &[9, 8, 10, 7, 11, 6, 12]);
+        lib.plan(24, 1, 22..27);
+        assert!(take(&inbox).iter().any(|(_, t)| t.idx == 24 && t.full));
+    }
+    #[test]
+    fn no_duplicate_on_promotion_and_wrap() {
+        let (mut lib, inbox, _) = harness();
+        lib.plan(0, -1, 0..0);
+        let in_flight = take(&inbox);
+        assert!(in_flight.iter().any(|(_, t)| t.idx == 39 && t.full));
+        lib.plan(39, -1, 0..0);
+        assert!(!take(&inbox).iter().any(|(_, t)| t.idx == 39));
+        assert_eq!(&lib.priority[..3], &[39, 38, 0]);
     }
 }

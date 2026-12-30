@@ -1,7 +1,33 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::{
     io::Read,
     path::{Path, PathBuf},
 };
+// Each worker parses one model at a time, including nested sidecar reads.
+// Bind the token to that worker only for the lifetime of the job.
+thread_local! {
+    static CANCEL: std::cell::RefCell<Option<Arc<AtomicBool>>>=const {std::cell::RefCell::new(None)};
+}
+pub fn with_cancel<T>(token: Arc<AtomicBool>, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CANCEL.set(self.0.take());
+        }
+    }
+    let _guard = Restore(CANCEL.replace(Some(token)));
+    work()
+}
+pub fn checkpoint() -> Result<(), String> {
+    if CANCEL.with_borrow(|token| token.as_ref().is_some_and(|t| t.load(Ordering::Relaxed))) {
+        return Err("Отменено".into());
+    }
+    Ok(())
+}
+
 pub const MAX_VERTICES: usize = 12_000_000;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
@@ -70,15 +96,26 @@ pub fn resource(parent: &Path, name: &str) -> Option<PathBuf> {
     Some(path)
 }
 pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    checkpoint()?;
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    if f.metadata().map_err(|e| e.to_string())?.len() > limit as u64 {
+    let len = f.metadata().map_err(|e| e.to_string())?.len();
+    if len > limit as u64 {
         return Err("Слишком большой файл".into());
     }
-    let mut v = Vec::new();
-    (&mut f)
-        .take(limit as u64 + 1)
-        .read_to_end(&mut v)
-        .map_err(|e| e.to_string())?;
+    let mut v = Vec::with_capacity(len as usize);
+    while v.len() <= limit {
+        checkpoint()?;
+        let n = (limit - v.len() + 1).min(1 << 20);
+        if (&mut f)
+            .take(n as u64)
+            .read_to_end(&mut v)
+            .map_err(|e| e.to_string())?
+            < n
+        {
+            break;
+        }
+    }
+    checkpoint()?;
     if v.len() > limit {
         return Err("Слишком большой файл".into());
     }
@@ -107,5 +144,18 @@ mod tests {
             resource(base, "tiles 01.png"),
             Some(base.join("tiles 01.png"))
         );
+    }
+    #[test]
+    fn cancelled_jobs_stop_before_io_and_do_not_poison_next_load() {
+        let token = Arc::new(AtomicBool::new(true));
+        with_cancel(token, || {
+            assert_eq!(read(Path::new("not-a-model"), 100).unwrap_err(), "Отменено");
+            let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3";
+            assert_eq!(
+                crate::obj::load(obj, Path::new(".")).unwrap_err(),
+                "Отменено"
+            );
+        });
+        checkpoint().unwrap();
     }
 }

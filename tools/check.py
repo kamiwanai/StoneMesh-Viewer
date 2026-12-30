@@ -35,7 +35,7 @@ def shot(h,name):
     im.thumbnail((1000,620));im.save(logs/(name+'-preview.png'))
     return im
 @contextmanager
-def viewer(path,tag):
+def viewer(path,tag,*,close_with_escape=True,settle=.35):
     with open(logs/(tag+'.txt'),'w')as f:
         p=sp.Popen([exe,path],stderr=f,env=dict(os.environ,QUICKMESH_TRACE='1'))
         try:
@@ -46,12 +46,21 @@ def viewer(path,tag):
                 if h and pid.value==p.pid and u.IsWindowVisible(h) and ' — ' in title(h):break
                 time.sleep(.05)
             else:raise RuntimeError('No viewer '+str(p.poll()))
-            time.sleep(.35)
+            time.sleep(settle)
             yield h,p
-            key(h,27)
+            if close_with_escape:key(h,27)
             assert p.wait(4)==0
         finally:
             if p.poll() is None:p.terminate();p.wait()
+def close_corner():
+    with viewer(samples,'close-corner',close_with_escape=False) as (h,p):
+        w,_=rect(h)
+        post(h,512,0,w-1,0)
+        shot(h,'close-corner')
+        post(h,513,1,w-1,0)
+        post(h,514,0,w-1,0)
+        assert p.wait(2)==0
+    print('Corner close OK')
 def run():
     with viewer(samples/'Ваза 1.obj','smoke') as (h,p):
         print(title(h),rect(h))
@@ -111,3 +120,4 @@ def dialog():
 if __name__=='__main__':
     dialog()
     run()
+    close_corner()

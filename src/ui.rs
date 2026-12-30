@@ -18,6 +18,28 @@ use windows::{
     },
 };
 const TILE: i32 = 152;
+const CLOSE_W: i32 = 48;
+const HEADER_H: i32 = 42;
+
+fn close_rect(w: i32) -> RECT {
+    rect(w - CLOSE_W, 0, CLOSE_W, HEADER_H)
+}
+fn over_close(w: i32, x: i32, y: i32) -> bool {
+    let r = close_rect(w);
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+unsafe fn draw_close(dc: HDC, w: i32, hover: bool) {
+    fill(dc, close_rect(w), if hover { 0x606060 } else { 0x303030 });
+    let pen = CreatePen(PS_SOLID, 2, COLORREF(0xffffff));
+    let old = SelectObject(dc, pen);
+    let (x, y) = (w - CLOSE_W / 2, HEADER_H / 2);
+    for d in [-7, 7] {
+        let _ = MoveToEx(dc, x - 7, y - d, None);
+        let _ = LineTo(dc, x + 7, y + d);
+    }
+    SelectObject(dc, old);
+    let _ = DeleteObject(pen);
+}
 const TOP: i32 = 82;
 const BOTTOM: i32 = TOP + 165;
 const WM_MOUSELEAVE: u32 = 0x2a3;
@@ -241,14 +263,14 @@ impl View {
             }
             text(
                 dc,
-                rect(220, 2, w - 365, 40),
+                rect(220, 2, w - 365 - CLOSE_W, 40),
                 &self.dir.to_string_lossy(),
                 false,
                 true,
             );
             text(
                 dc,
-                rect(w - 140, 2, 130, 40),
+                rect(w - 140 - CLOSE_W, 2, 130, 40),
                 &format!(
                     "{}  /  {}",
                     (self.idx + 1).min(self.lib.files.len()),
@@ -257,6 +279,7 @@ impl View {
                 true,
                 false,
             );
+            draw_close(dc, w, over_close(w, mx, my));
             if self.dirs.is_empty() {
                 text(
                     dc,
@@ -402,7 +425,11 @@ impl View {
             }
             WM_LBUTTONDBLCLK if !self.panel => self.toggle(),
             WM_LBUTTONDOWN if self.panel => {
-                if y < 42 {
+                if over_close(self.w, x, y) {
+                    PostQuitMessage(0);
+                    return false;
+                }
+                if y < HEADER_H {
                     if (8..102).contains(&x) {
                         if let Some(dir) = self.dir.parent() {
                             self.folder(dir.to_owned())
@@ -543,6 +570,16 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if !view.event(&msg) {
             continue;
+        }
+        // Apply every step but skip obsolete draws when key repeat outruns Present.
+        if view.pending.is_some() {
+            let mut next = MSG::default();
+            if PeekMessageW(&mut next, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE).as_bool()
+                && next.message == WM_KEYDOWN
+                && matches!(next.wParam.0, 37 | 39)
+            {
+                continue;
+            }
         }
         let mut r = RECT::default();
         GetClientRect(hwnd, &mut r)?;

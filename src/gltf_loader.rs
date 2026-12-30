@@ -16,6 +16,7 @@ struct MatInfo {
     color: [f32; 3],
     texture: Option<usize>,
     uv_set: u32,
+    uv_transform: Option<[[f32; 3]; 2]>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +78,7 @@ struct Loader<'a> {
 
 pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
     let gltf = parse(data)?;
+    model::checkpoint()?;
     let root = gltf.document.as_json();
     if !root.asset.version.starts_with("2.") {
         return Err("Поддерживается glTF 2.0".into());
@@ -85,6 +87,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
         return Err("Слишком много буферов".into());
     }
     let buffers = load_buffers(root, gltf.blob.as_deref(), parent);
+    model::checkpoint()?;
     let mut loader = Loader {
         root,
         buffers: &buffers,
@@ -125,6 +128,9 @@ fn load_buffers(
     let mut remaining = MAX_TOTAL_BYTES;
     let mut out = Vec::with_capacity(root.buffers.len());
     for buffer in &root.buffers {
+        if model::checkpoint().is_err() {
+            break;
+        }
         match load_buffer(buffer, blob, parent, remaining) {
             Ok((data, used)) => match remaining.checked_sub(used) {
                 Some(left) => {
@@ -271,6 +277,7 @@ impl<'a> Loader<'a> {
         prim: &'a json::mesh::Primitive,
         world: &World,
     ) -> Result<(), String> {
+        model::checkpoint()?;
         let kind = match &prim.mode {
             Checked::Valid(json::mesh::Mode::Triangles) => Kind::Triangles,
             Checked::Valid(json::mesh::Mode::TriangleStrip) => Kind::Strip,
@@ -327,7 +334,13 @@ impl<'a> Loader<'a> {
             if accessor_count(self.root, idx)? != pos_count {
                 return Err("Неверное количество UV".into());
             }
-            let uv = read_uv(self.root, self.buffers, idx)?;
+            let mut uv = read_uv(self.root, self.buffers, idx)?;
+            if let Some([a, b]) = mat.uv_transform {
+                for point in &mut uv {
+                    let [u, v] = *point;
+                    *point = [a[0] * u + a[1] * v + a[2], b[0] * u + b[1] * v + b[2]];
+                }
+            }
             if uv.len() != pos_count {
                 return Err("Несогласованный аксессор TEXCOORD".into());
             }
@@ -363,10 +376,14 @@ impl<'a> Loader<'a> {
             }
         };
         let part = &mut self.model.parts[part_index];
-        part.vertices
-            .try_reserve(vertices.len())
-            .map_err(|_| "Недостаточно памяти".to_string())?;
-        part.vertices.extend(vertices);
+        if part.vertices.is_empty() {
+            part.vertices = vertices;
+        } else {
+            part.vertices
+                .try_reserve(vertices.len())
+                .map_err(|_| "Недостаточно памяти".to_string())?;
+            part.vertices.extend(vertices);
+        }
         self.total_vertices += out_verts;
         self.model.faces += tris;
         self.model.triangles += tris;
@@ -382,6 +399,7 @@ impl<'a> Loader<'a> {
                 color: [0.8; 3],
                 texture: None,
                 uv_set: 0,
+                uv_transform: None,
             },
             Some(index) => {
                 let root = self.root;
@@ -392,22 +410,29 @@ impl<'a> Loader<'a> {
                 let pbr = &material.pbr_metallic_roughness;
                 let factor = pbr.base_color_factor.0;
                 let tint = [clamp01(factor[0]), clamp01(factor[1]), clamp01(factor[2])];
-                let tex = pbr
-                    .base_color_texture
-                    .as_ref()
-                    .map(|t| (t.tex_coord, t.index.value()));
-                let uv_set = tex.map_or(0, |t| t.0);
-                let texture = if let Some((_, tex_index)) = tex {
-                    let source = root.textures.get(tex_index).map(|t| t.source.value());
-                    match source {
-                        Some(image_index) if image_index != u32::MAX as usize => {
-                            self.resolve_image(image_index)
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
+                let tex = pbr.base_color_texture.as_ref();
+                let transform = tex.and_then(|t| t.extensions.as_ref()?.texture_transform.as_ref());
+                let uv_set = transform
+                    .and_then(|tr| tr.tex_coord)
+                    .unwrap_or_else(|| tex.map_or(0, |t| t.tex_coord));
+                // KHR_texture_transform: scale, then rotate around (0,0), then translate.
+                let uv_transform = transform.map(|tr| {
+                    let [x, y] = tr.scale.0;
+                    let [u, v] = tr.offset.0;
+                    let (sin, cos) = tr.rotation.0.sin_cos();
+                    [[cos * x, -sin * y, u], [sin * x, cos * y, v]]
+                });
+                let texture = tex.and_then(|t| {
+                    let data = root.textures.get(t.index.value())?;
+                    let webp = data
+                        .extensions
+                        .as_ref()
+                        .and_then(|ext| ext.others.get("EXT_texture_webp"))
+                        .and_then(|ext| ext.get("source")?.as_u64())
+                        .and_then(|i| usize::try_from(i).ok());
+                    webp.and_then(|i| self.resolve_image(i))
+                        .or_else(|| self.resolve_image(data.source.value()))
+                });
                 let color = if texture.is_some() || tint != [1.0; 3] {
                     tint
                 } else {
@@ -417,6 +442,7 @@ impl<'a> Loader<'a> {
                     color,
                     texture,
                     uv_set,
+                    uv_transform,
                 }
             }
         };
@@ -656,78 +682,86 @@ fn read_positions(
     buffers: &[Result<Vec<u8>, String>],
     index: usize,
 ) -> Result<Vec<[f32; 3]>, String> {
-    let (count, ct, dims, accessor) = accessor_info(root, index)?;
-    if dims != AccessorType::Vec3 || ct != ComponentType::F32 {
-        return Err("POSITION должен быть FLOAT VEC3".into());
-    }
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let item_size = 12;
-    let mut out = Vec::new();
-    out.try_reserve_exact(count)
-        .map_err(|_| "Недостаточно памяти".to_string())?;
-    match base_layout(root, buffers, accessor, count, item_size)? {
-        Some((slice, offset, stride)) => {
-            for i in 0..count {
-                let p = offset + stride * i;
-                out.push([f32_le(slice, p), f32_le(slice, p + 4), f32_le(slice, p + 8)]);
-            }
-        }
-        None => out.resize(count, [0.0; 3]),
-    }
-    if let Some(sparse) = accessor.sparse.as_ref() {
-        let layout = sparse_layout(root, buffers, sparse, count, item_size)?;
-        for k in 0..layout.count {
-            let i = layout.index(k);
-            if i >= count {
-                return Err("Индекс sparse вне аксессора".into());
-            }
-            let b = layout.value(k, item_size);
-            out[i] = [f32_le(b, 0), f32_le(b, 4), f32_le(b, 8)];
-        }
-    }
-    Ok(out)
+    read_attribute(root, buffers, index, AccessorType::Vec3, "POSITION")
 }
-
 fn read_uv(
     root: &json::Root,
     buffers: &[Result<Vec<u8>, String>],
     index: usize,
 ) -> Result<Vec<[f32; 2]>, String> {
+    read_attribute(root, buffers, index, AccessorType::Vec2, "TEXCOORD")
+}
+
+// KHR_mesh_quantization stores an integer directly unless normalized is set.
+// World and material matrices provide the remaining dequantization.
+fn read_attribute<const N: usize>(
+    root: &json::Root,
+    buffers: &[Result<Vec<u8>, String>],
+    index: usize,
+    expected: AccessorType,
+    label: &str,
+) -> Result<Vec<[f32; N]>, String> {
     let (count, ct, dims, accessor) = accessor_info(root, index)?;
-    if dims != AccessorType::Vec2
-        || !matches!(
-            ct,
-            ComponentType::U8 | ComponentType::U16 | ComponentType::F32
-        )
-    {
-        return Err("Некорректный аксессор TEXCOORD".into());
+    if dims != expected || ct == ComponentType::U32 {
+        return Err(format!("Некорректный формат {label}: {ct:?} {dims:?}"));
     }
-    if count == 0 {
-        return Ok(Vec::new());
-    }
-    let item_size = ct.size() * 2;
+    let size = ct.size();
+    let item_size = size * N;
+    let decode = |bytes: &[u8]| {
+        std::array::from_fn(|i| {
+            let p = i * size;
+            let normalized = accessor.normalized;
+            match ct {
+                ComponentType::F32 => f32_le(bytes, p),
+                ComponentType::U8 => bytes[p] as f32 / if normalized { 255. } else { 1. },
+                ComponentType::U16 => {
+                    u16_le(bytes, p) as f32 / if normalized { 65535. } else { 1. }
+                }
+                ComponentType::I8 => {
+                    let x = bytes[p] as i8 as f32;
+                    if normalized {
+                        (x / 127.).max(-1.)
+                    } else {
+                        x
+                    }
+                }
+                ComponentType::I16 => {
+                    let x = u16_le(bytes, p) as i16 as f32;
+                    if normalized {
+                        (x / 32767.).max(-1.)
+                    } else {
+                        x
+                    }
+                }
+                ComponentType::U32 => unreachable!(),
+            }
+        })
+    };
     let mut out = Vec::new();
+    if count == 0 {
+        return Ok(out);
+    }
+    let base = base_layout(root, buffers, accessor, count, item_size)?;
     out.try_reserve_exact(count)
         .map_err(|_| "Недостаточно памяти".to_string())?;
-    match base_layout(root, buffers, accessor, count, item_size)? {
-        Some((slice, offset, stride)) => {
-            for i in 0..count {
-                let p = offset + stride * i;
-                out.push(decode_uv(ct, &slice[p..p + item_size]));
+    if let Some((slice, offset, stride)) = base {
+        for i in 0..count {
+            if i % 16384 == 0 {
+                model::checkpoint()?;
             }
+            let p = offset + i * stride;
+            out.push(decode(&slice[p..p + item_size]));
         }
-        None => out.resize(count, [0.0; 2]),
+    } else {
+        out.resize(count, [0.; N]);
     }
     if let Some(sparse) = accessor.sparse.as_ref() {
         let layout = sparse_layout(root, buffers, sparse, count, item_size)?;
         for k in 0..layout.count {
-            let i = layout.index(k);
-            if i >= count {
-                return Err("Индекс sparse вне аксессора".into());
-            }
-            out[i] = decode_uv(ct, layout.value(k, item_size));
+            let slot = out
+                .get_mut(layout.index(k))
+                .ok_or_else(|| "Индекс sparse вне аксессора".to_string())?;
+            *slot = decode(layout.value(k, item_size));
         }
     }
     Ok(out)
@@ -757,6 +791,9 @@ fn read_indices(
     match base_layout(root, buffers, accessor, count, item_size)? {
         Some((slice, offset, stride)) => {
             for i in 0..count {
+                if i % 16384 == 0 {
+                    model::checkpoint()?;
+                }
                 let p = offset + stride * i;
                 out.push(decode_index(ct, &slice[p..p + item_size]));
             }
@@ -789,6 +826,9 @@ fn build_vertices(
     out.try_reserve_exact(out_verts)
         .map_err(|_| "Недостаточно памяти".to_string())?;
     for t in 0..tris {
+        if t % 4096 == 0 {
+            model::checkpoint()?;
+        }
         let sources: [usize; 3] = match kind {
             Kind::Triangles => [t * 3, t * 3 + 1, t * 3 + 2],
             Kind::Strip => {
@@ -928,15 +968,6 @@ fn u16_le(b: &[u8], o: usize) -> u16 {
 
 fn u32_le(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
-}
-
-fn decode_uv(ct: ComponentType, b: &[u8]) -> [f32; 2] {
-    match ct {
-        ComponentType::U8 => [b[0] as f32 / 255.0, b[1] as f32 / 255.0],
-        ComponentType::U16 => [u16_le(b, 0) as f32 / 65535.0, u16_le(b, 2) as f32 / 65535.0],
-        ComponentType::F32 => [f32_le(b, 0), f32_le(b, 4)],
-        _ => [0.0; 2],
-    }
 }
 
 fn decode_index(ct: ComponentType, b: &[u8]) -> u32 {
@@ -1329,5 +1360,74 @@ mod tests {
 
         let bad_glb = [b'g', b'l', b'T', b'F', 2, 0, 0, 0, 4, 0, 0, 0];
         assert!(load(&bad_glb, Path::new(".")).is_err());
+    }
+    #[test]
+    fn quantized_position_stride_and_world_transform() {
+        let json = r#"{
+          "asset":{"version":"2.0"},"extensionsRequired":["KHR_mesh_quantization"],
+          "nodes":[{"mesh":0,"translation":[-1,2,0],"scale":[0.5,0.5,0.5]}],
+          "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+          "buffers":[{"byteLength":24}],
+          "bufferViews":[{"buffer":0,"byteLength":24,"byteStride":8}],
+          "accessors":[{"bufferView":0,"componentType":5123,"count":3,"type":"VEC3"}]
+        }"#;
+        let bin: Vec<u8> = [0u16, 0, 0, 99, 16383, 0, 0, 99, 0, 6, 2, 99]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let m = load(&make_glb(json, &bin), Path::new(".")).unwrap();
+        let v = &m.parts[0].vertices;
+        assert_eq!(v[1].pos, [8190.5, 2., 0.]);
+        assert_eq!(v[2].pos, [-1., 5., 1.]);
+    }
+
+    #[test]
+    fn signed_normalized_sparse_position() {
+        let json = r#"{
+          "asset":{"version":"2.0"},"extensionsRequired":["KHR_mesh_quantization"],
+          "nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+          "buffers":[{"byteLength":8}],
+          "bufferViews":[{"buffer":0,"byteLength":1},{"buffer":0,"byteOffset":4,"byteLength":4}],
+          "accessors":[{"componentType":5120,"normalized":true,"count":3,"type":"VEC3",
+              "sparse":{"count":1,"indices":{"bufferView":0,"componentType":5121},"values":{"bufferView":1}}}]
+        }"#;
+        let m = load(
+            &make_glb(json, &[1, 0, 0, 0, 128, 127, 0, 0]),
+            Path::new("."),
+        )
+        .unwrap();
+        assert_eq!(m.parts[0].vertices[1].pos, [-1., 1., 0.]);
+    }
+
+    fn transformed_model() -> Model {
+        let json = r#"{
+          "asset":{"version":"2.0"},"extensionsRequired":["EXT_texture_webp"],
+          "nodes":[{"mesh":0}],
+          "meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_1":1},"material":0}]}],
+          "buffers":[{"byteLength":66}],
+          "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24}],
+          "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                       {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}],
+          "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,
+            "extensions":{"KHR_texture_transform":{"texCoord":1,"scale":[16,2],"offset":[1,2],"rotation":1.57079633}}}}}],
+          "textures":[{"extensions":{"EXT_texture_webp":{"source":0}}}],
+          "images":[{"uri":"albedo.webp"}]
+        }"#;
+        load(&make_glb(json, &triangle_buffer()), Path::new(".")).unwrap()
+    }
+    #[test]
+    fn transformed_uv_set() {
+        let m = transformed_model();
+        let uv = m.parts[0].vertices[0].uv;
+        assert!(
+            (uv[0] + 0.5).abs() < 1e-5 && (uv[1] - 6.).abs() < 1e-5,
+            "{uv:?}"
+        );
+    }
+    #[test]
+    fn webp_only_source() {
+        let m = transformed_model();
+        assert_eq!(m.parts[0].texture, Some(0));
+        assert!(matches!(&m.images[0],Image::File(p) if p.ends_with("albedo.webp")));
     }
 }

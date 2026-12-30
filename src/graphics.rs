@@ -8,19 +8,27 @@ use windows::{
             Direct3D::{Fxc::*, *},
             Direct3D11::*,
             Dxgi::{Common::*, *},
-            Gdi::HDC,
+            Gdi::{GdiFlush, HDC},
             Imaging::*,
         },
         System::Com::*,
     },
 };
 
+struct Targets {
+    color: ID3D11Texture2D,
+    back: ID3D11Texture2D,
+    rt: ID3D11RenderTargetView,
+    direct: ID3D11RenderTargetView,
+    had_overlay: bool,
+    ds: ID3D11DepthStencilView,
+}
 pub struct Renderer {
     pub device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     swap: IDXGISwapChain,
     size: (u32, u32),
-    targets: Option<(ID3D11RenderTargetView, ID3D11DepthStencilView)>,
+    targets: Option<Targets>,
     params: ID3D11Buffer,
 }
 pub struct Batch {
@@ -201,9 +209,19 @@ impl Renderer {
             DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE,
         )?;
         let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+        let mut direct = None;
+        self.device
+            .CreateRenderTargetView(&back, None, Some(&mut direct))?;
+        let mut color = None;
+        self.device.CreateTexture2D(
+            &tex_desc(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET),
+            None,
+            Some(&mut color),
+        )?;
+        let color = color.unwrap();
         let (mut rt, mut depth, mut ds) = (None, None, None);
         self.device
-            .CreateRenderTargetView(&back, None, Some(&mut rt))?;
+            .CreateRenderTargetView(&color, None, Some(&mut rt))?;
         self.device.CreateTexture2D(
             &tex_desc(
                 w,
@@ -216,7 +234,14 @@ impl Renderer {
         )?;
         self.device
             .CreateDepthStencilView(depth.as_ref().unwrap(), None, Some(&mut ds))?;
-        self.targets = Some((rt.unwrap(), ds.unwrap()));
+        self.targets = Some(Targets {
+            color,
+            back,
+            rt: rt.unwrap(),
+            direct: direct.unwrap(),
+            had_overlay: false,
+            ds: ds.unwrap(),
+        });
         self.size = (w, h);
         Ok(())
     }
@@ -232,7 +257,19 @@ impl Renderer {
         if self.size != (w, h) || self.targets.is_none() {
             self.resize(w, h)?;
         }
-        let (rt, ds) = self.targets.as_ref().unwrap();
+        let Targets {
+            rt,
+            ds,
+            color,
+            back,
+            direct,
+            had_overlay,
+        } = self.targets.as_mut().unwrap();
+        // Copy over all GDI pixels on the next frame, then return to direct drawing.
+        let copy = *had_overlay;
+        *had_overlay = overlay;
+        let rt: &ID3D11RenderTargetView = if copy { rt } else { direct };
+        let ds = &*ds;
         let ctx = &self.ctx;
         ctx.OMSetRenderTargets(Some(&[Some(rt.clone())]), ds);
         ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -271,11 +308,16 @@ impl Renderer {
             ctx.PSSetShaderResources(0, Some(&[None]));
             ctx.IASetVertexBuffers(0, 1, Some(&None), Some(&0), Some(&0));
         }
+        ctx.OMSetRenderTargets(None, None);
+        if copy {
+            ctx.CopyResource(&*back, &*color);
+        }
         if overlay {
-            ctx.OMSetRenderTargets(None, None);
             let surface: IDXGISurface1 = self.swap.GetBuffer(0)?;
             let dc = surface.GetDC(false)?;
             paint(dc);
+            // Finish queued GDI text drawing before handing the back buffer to DXGI.
+            let _ = GdiFlush();
             surface.ReleaseDC(None)?;
         }
         self.swap.Present(0, DXGI_PRESENT(0)).ok()
@@ -302,6 +344,28 @@ fn tex_desc(w: u32, h: u32, fmt: DXGI_FORMAT, bind: D3D11_BIND_FLAG) -> D3D11_TE
 unsafe fn decode(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let factory: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(data))
+            .map_err(|_| Error::from(E_INVALIDARG))?;
+        decoder.set_memory_limit(256 << 20);
+        let (w, h) = decoder.dimensions();
+        check_size(w, h)?;
+        let (format, bpp) = if decoder.has_alpha() {
+            (GUID_WICPixelFormat32bppRGBA, 4)
+        } else {
+            (GUID_WICPixelFormat24bppRGB, 3)
+        };
+        let mut pixels = vec![0; (w * h * bpp) as usize];
+        decoder
+            .read_image(&mut pixels)
+            .map_err(|_| Error::from(E_INVALIDARG))?;
+        // Avoid a premultiply/unpremultiply round trip on already sized RGBA.
+        if bpp == 4 && w.max(h) <= 2048 {
+            return Ok((w, h, pixels));
+        }
+        let frame = factory.CreateBitmapFromMemory(w, h, &format, w * bpp, &pixels)?;
+        return scale_rgba(&factory, &frame.cast()?, w, h);
+    }
     let stream = factory.CreateStream()?;
     stream.InitializeFromMemory(data)?;
     let decoder =
@@ -309,14 +373,26 @@ unsafe fn decode(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
     let frame = decoder.GetFrame(0)?;
     let (mut w, mut h) = (0, 0);
     frame.GetSize(&mut w, &mut h)?;
+    check_size(w, h)?;
+    scale_rgba(&factory, &frame.cast()?, w, h)
+}
+fn check_size(w: u32, h: u32) -> Result<()> {
     if w == 0 || h == 0 || w as u64 * h as u64 > 70_000_000 {
         return Err(E_INVALIDARG.into());
     }
+    Ok(())
+}
+unsafe fn scale_rgba(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapSource,
+    mut w: u32,
+    mut h: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
     let scaler = factory.CreateBitmapScaler()?;
     let k = (2048. / w.max(h) as f64).min(1.);
     w = ((w as f64 * k) as u32).max(1);
     h = ((h as f64 * k) as u32).max(1);
-    scaler.Initialize(&frame, w, h, WICBitmapInterpolationModeLinear)?;
+    scaler.Initialize(frame, w, h, WICBitmapInterpolationModeLinear)?;
     let src = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &scaler)?;
     let mut rgba = vec![0; (w * h * 4) as usize];
     src.CopyPixels(null(), w * 4, &mut rgba)?;
@@ -324,6 +400,7 @@ unsafe fn decode(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
 }
 unsafe fn texture(d: &ID3D11Device, data: &[u8]) -> Result<(ID3D11ShaderResourceView, usize)> {
     let (w, h, pix) = decode(data)?;
+    checkpoint().map_err(|_| Error::from(E_ABORT))?;
     let mut tex = None;
     d.CreateTexture2D(
         &tex_desc(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE),
@@ -346,7 +423,10 @@ pub fn normalize(m: &mut Model) -> std::result::Result<f32, String> {
     if m.parts.is_empty() || m.parts.len() > 8192 {
         return Err("Нет геометрии или слишком много материалов".into());
     }
-    for v in m.parts.iter().flat_map(|p| &p.vertices) {
+    for (idx, v) in m.parts.iter().flat_map(|p| &p.vertices).enumerate() {
+        if idx % 16384 == 0 {
+            checkpoint()?;
+        }
         for i in 0..3 {
             let n = v.pos[i];
             if !n.is_finite() || n.abs() > 1e30 {
@@ -362,7 +442,10 @@ pub fn normalize(m: &mut Model) -> std::result::Result<f32, String> {
     if span < 1e-30 {
         return Err("Пустая геометрия".into());
     }
-    for v in m.parts.iter_mut().flat_map(|p| &mut p.vertices) {
+    for (idx, v) in m.parts.iter_mut().flat_map(|p| &mut p.vertices).enumerate() {
+        if idx % 16384 == 0 {
+            checkpoint()?;
+        }
         for i in 0..3 {
             v.pos[i] = (2. * v.pos[i] - lo[i] - hi[i]) / span;
         }
@@ -507,4 +590,33 @@ pub fn preview(m: &Model, fit: f32) -> Vec<u32> {
         }
     }
     color
+}
+
+#[cfg(test)]
+#[test]
+fn webp_decode_preserves_color_and_alpha() {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        for (color, bytes, expected) in [
+            (
+                image_webp::ColorType::Rgb8,
+                &[34, 128, 210][..],
+                [34, 128, 210, 255],
+            ),
+            (
+                image_webp::ColorType::Rgba8,
+                &[1, 50, 99, 123][..],
+                [1, 50, 99, 123],
+            ),
+        ] {
+            let mut webp = Vec::new();
+            image_webp::WebPEncoder::new(&mut webp)
+                .encode(bytes, 1, 1, color)
+                .unwrap();
+            let (w, h, pix) = decode(&webp).unwrap();
+            assert_eq!((w, h), (1, 1));
+            assert_eq!(pix, expected);
+        }
+        CoUninitialize();
+    }
 }
