@@ -8,13 +8,13 @@ fn run(cmd: &mut Command) {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/QuickMesh.ico");
-    println!("cargo:rerun-if-changed=assets/QuickMesh.rc");
+    println!("cargo:rerun-if-changed=assets/StoneMeshViewer.ico");
+    println!("cargo:rerun-if-changed=assets/StoneMeshViewer.rc");
     println!("cargo:rerun-if-changed=THIRD-PARTY.txt");
     println!("cargo:rerun-if-changed=Cargo.toml");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    let rc = out.join("QuickMesh.rc");
-    let res = out.join("QuickMesh.res");
+    let rc = out.join("StoneMeshViewer.rc");
+    let res = out.join("StoneMeshViewer.res");
     let version = env!("CARGO_PKG_VERSION");
     let numeric = format!(
         "{},{},{},0",
@@ -24,7 +24,7 @@ fn main() {
     );
     fs::write(
         &rc,
-        include_str!("assets/QuickMesh.rc")
+        include_str!("assets/StoneMeshViewer.rc")
             .replace("@NUMERIC@", &numeric)
             .replace("@VERSION@", version),
     )
@@ -36,7 +36,7 @@ fn main() {
 
     let resource = if env::var("CARGO_CFG_TARGET_ENV").unwrap() == "gnu" {
         // GNU ld expects a COFF object, not the .res accepted by link.exe.
-        let obj = out.join("QuickMesh.obj");
+        let obj = out.join("StoneMeshViewer.obj");
         let cvtres = PathBuf::from(env::var_os("WINDIR").unwrap())
             .join(r"Microsoft.NET\Framework64\v4.0.30319\cvtres.exe");
         run(Command::new(cvtres)
@@ -47,5 +47,8 @@ fn main() {
     } else {
         res
     };
-    println!("cargo:rustc-link-arg-bin=QuickMesh={}", resource.display());
+    println!(
+        "cargo:rustc-link-arg-bin=StoneMeshViewer={}",
+        resource.display()
+    );
 }

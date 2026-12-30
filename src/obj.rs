@@ -394,7 +394,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
             let path = std::env::temp_dir().join(format!(
-                "quickmesh_obj_{}_{}_{}",
+                "stonemesh_obj_{}_{}_{}",
                 std::process::id(),
                 tag,
                 NEXT.fetch_add(1, Ordering::Relaxed)

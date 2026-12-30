@@ -1,9 +1,9 @@
 [package]
-name = "quickmesh"
+name = "stonemesh-viewer"
 version = "0.1.0"
 edition = "2021"
 [[bin]]
-name = "QuickMesh"
+name = "StoneMeshViewer"
 path = "src/main.rs"
 
 [dependencies]

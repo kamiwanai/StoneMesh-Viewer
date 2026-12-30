@@ -42,7 +42,7 @@ try {
         }
     }
     foreach ($bytes in $images) { $out.Write($bytes) }
-    [IO.File]::WriteAllBytes((Join-Path $assets 'QuickMesh.ico'),$ico.ToArray())
+    [IO.File]::WriteAllBytes((Join-Path $assets 'StoneMeshViewer.ico'),$ico.ToArray())
 } finally {
     $out.Dispose()
     $ico.Dispose()

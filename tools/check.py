@@ -1,4 +1,4 @@
-"""Black-box test of the local QuickMesh window. Only post input to the child HWND."""
+"""Black-box test of the local StoneMesh Viewer window. Only post input to the child HWND."""
 import ctypes as c, ctypes.wintypes as wt, subprocess as sp, os, sys,time,statistics,math
 from pathlib import Path
 from contextlib import contextmanager
@@ -6,7 +6,7 @@ u=c.windll.user32
 u.SetProcessDpiAwarenessContext(c.c_void_p(-4))
 root=Path(__file__).resolve().parents[1]
 os.chdir(root)
-exe=root/'dist/QuickMesh.exe'
+exe=root/'dist/StoneMeshViewer.exe'
 logs=root/'logs'
 logs.mkdir(exist_ok=True)
 samples=root/'fixtures/Модели 01'
@@ -37,10 +37,10 @@ def shot(h,name):
 @contextmanager
 def viewer(path,tag,*,close_with_escape=True,settle=.35):
     with open(logs/(tag+'.txt'),'w')as f:
-        p=sp.Popen([exe,path],stderr=f,env=dict(os.environ,QUICKMESH_TRACE='1'))
+        p=sp.Popen([exe,path],stderr=f,env=dict(os.environ,STONEMESH_TRACE='1'))
         try:
             for i in range(120):
-                h=u.FindWindowW('QuickMeshViewer',None)
+                h=u.FindWindowW('StoneMeshViewer',None)
                 pid=wt.DWORD()
                 if h:u.GetWindowThreadProcessId(h,c.byref(pid))
                 if h and pid.value==p.pid and u.IsWindowVisible(h) and ' — ' in title(h):break

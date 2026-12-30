@@ -1,4 +1,4 @@
-1 ICON "assets/QuickMesh.ico"
+1 ICON "assets/StoneMeshViewer.ico"
 101 RCDATA "THIRD-PARTY.txt"
 
 1 VERSIONINFO
@@ -11,11 +11,11 @@ BEGIN
     BEGIN
         BLOCK "040904B0"
         BEGIN
-            VALUE "FileDescription", "QuickMesh"
+            VALUE "FileDescription", "StoneMesh Viewer"
             VALUE "FileVersion", "@VERSION@"
-            VALUE "InternalName", "QuickMesh"
-            VALUE "OriginalFilename", "QuickMesh.exe"
-            VALUE "ProductName", "QuickMesh"
+            VALUE "InternalName", "StoneMesh Viewer"
+            VALUE "OriginalFilename", "StoneMeshViewer.exe"
+            VALUE "ProductName", "StoneMesh Viewer"
             VALUE "ProductVersion", "@VERSION@"
         END
     END

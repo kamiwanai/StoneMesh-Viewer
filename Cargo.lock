@@ -124,16 +124,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
-name = "quickmesh"
-version = "0.1.0"
-dependencies = [
- "fbx-rs",
- "gltf",
- "image-webp",
- "windows",
-]
-
-[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -182,6 +172,16 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "stonemesh-viewer"
+version = "0.1.0"
+dependencies = [
+ "fbx-rs",
+ "gltf",
+ "image-webp",
+ "windows",
 ]
 
 [[package]]

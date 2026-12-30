@@ -2,7 +2,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Collections.Generic;
-public static class QuickMeshRegistration {
+public static class StoneMeshViewerRegistration {
   [DllImport("shell32.dll")] public static extern void SHChangeNotify(int id, int flags, IntPtr a, IntPtr b);
   [DllImport("Shlwapi.dll",CharSet=CharSet.Unicode)] static extern int AssocQueryStringW(uint flags,uint str,string assoc,string extra,StringBuilder output,ref uint size);
   [ComImport,InterfaceType(ComInterfaceType.InterfaceIsIUnknown),Guid("F04061AC-1659-4a3f-A954-775AA57FC083")]

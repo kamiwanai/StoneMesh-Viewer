@@ -42,8 +42,8 @@ unsafe fn start() -> Result<()> {
     };
     let path = std::path::absolute(&path).unwrap_or(path);
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-    let class = w!("QuickMeshViewer");
-    // Resource 1 is the multi-size icon group in assets/QuickMesh.rc.
+    let class = w!("StoneMeshViewer");
+    // Resource 1 is the multi-size icon group in assets/StoneMeshViewer.rc.
     let load_icon = |width, height| -> Result<HICON> {
         let handle = LoadImageW(
             instance,
@@ -72,7 +72,7 @@ unsafe fn start() -> Result<()> {
     let hwnd = CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         class,
-        w!("QuickMesh"),
+        w!("StoneMesh Viewer"),
         WS_POPUP,
         0,
         0,
@@ -92,7 +92,7 @@ fn main() {
             MessageBoxW(
                 None,
                 &HSTRING::from(e.to_string()),
-                w!("QuickMesh"),
+                w!("StoneMesh Viewer"),
                 MB_ICONERROR,
             );
         }

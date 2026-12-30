@@ -167,9 +167,9 @@ impl View {
         }
         self.plan();
         let title = if let Some(p) = self.lib.files.get(idx) {
-            format!("{}  —  QuickMesh", name(p))
+            format!("{}  —  StoneMesh Viewer", name(p))
         } else {
-            "QuickMesh".to_owned()
+            "StoneMesh Viewer".to_owned()
         };
         let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
         if self.trace {
@@ -558,7 +558,7 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
         w: 1000,
         h: 700,
         wheel: 0,
-        trace: std::env::var_os("QUICKMESH_TRACE").is_some(),
+        trace: std::env::var_os("STONEMESH_TRACE").is_some(),
         epoch,
         pending: None,
         font: CreateFontW(-17, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")),

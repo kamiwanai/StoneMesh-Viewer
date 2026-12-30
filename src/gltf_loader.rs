@@ -1108,7 +1108,7 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "quickmesh_gltf_{}_{}_{}",
+            "stonemesh_gltf_{}_{}_{}",
             std::process::id(),
             tag,
             nanos

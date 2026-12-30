@@ -1,8 +1,8 @@
-# Проверка QuickMesh · 30 декабря 2026
+# Проверка StoneMesh Viewer · 30 декабря 2026
 
-## Портативный выпуск 0.1.0
+## Портативный выпуск StoneMesh Viewer 0.1.0
 
-[QuickMesh.exe](dist/QuickMesh.exe) для Windows x64 занимает 5 154 816 байт. SHA-256 `2EFB5920C5D25A2B45DB2FD3DC7C7454CC0BF48504327C91C26439972B6FE726`.
+[StoneMeshViewer.exe](dist/StoneMeshViewer.exe) для Windows x64 занимает 5 154 816 байт. SHA-256 `D0F7F8B117D0FAD6DA8ACCA3DF30C231E2DFB2817081D7110A485A60EEDA4495`.
 
 Встроены 10 размеров иконки от 16 до 256 пикселей, версия и уведомления о сторонних компонентах. Проверены извлечение иконки Windows, большой и малый значки окна, запуск и открытие GLB из временной папки с одним EXE. Инструкция по сборке находится в [README](README.md).
 

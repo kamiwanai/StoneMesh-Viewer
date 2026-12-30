@@ -127,7 +127,7 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_nonlocal_and_special_resources() {
-        let base = Path::new(r"E:\projects\QuickMesh");
+        let base = Path::new(r"C:\Models");
         for bad in [
             r"\\server\share\a.png",
             "//server/s",

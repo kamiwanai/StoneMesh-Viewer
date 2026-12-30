@@ -290,7 +290,7 @@ impl Library {
             self.queue.pop_front();
             let cancel = Arc::new(AtomicBool::new(false));
             w.busy = Some((idx, full, cancel.clone()));
-            if std::env::var_os("QUICKMESH_TRACE").is_some() {
+            if std::env::var_os("STONEMESH_TRACE").is_some() {
                 eprintln!("dispatch {current} {idx} {full} {slot}");
             }
             let _ = w.tx.send(Task {
