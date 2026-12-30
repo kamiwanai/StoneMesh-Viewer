@@ -52,18 +52,31 @@ def viewer(path,tag,*,close_with_escape=True,settle=.35):
             assert p.wait(4)==0
         finally:
             if p.poll() is None:p.terminate();p.wait()
+def hover_panel(h,x,y):
+    # Re-enter the auto-hidden panel before each synthetic interaction.
+    post(h,512,0,x,0)
+    post(h,512,0,x,y)
+
 def close_corner():
     with viewer(samples,'close-corner',close_with_escape=False) as (h,p):
         w,_=rect(h)
         post(h,512,0,w-1,0)
         shot(h,'close-corner')
+        hover_panel(h,w-1,0)
         post(h,513,1,w-1,0)
         post(h,514,0,w-1,0)
         assert p.wait(2)==0
     print('Corner close OK')
+def check_icon(h):
+    # Both task switching and the small title bar icon use the window class.
+    u.GetClassLongPtrW.restype=c.c_size_t
+    assert u.GetClassLongPtrW(h,-14), 'Missing large window icon'
+    assert u.GetClassLongPtrW(h,-34), 'Missing small window icon'
+
 def run():
     with viewer(samples/'Ваза 1.obj','smoke') as (h,p):
         print(title(h),rect(h))
+        check_icon(h)
         key(h,67);shot(h,'obj')
         key(h,86);shot(h,'grey')
         key(h,39);shot(h,'fbx-grey');key(h,86);shot(h,'fbx')
@@ -80,12 +93,12 @@ def run():
         assert rect(h)[0]<w
         post(h,515,0,500,500);time.sleep(.2)
         assert rect(h)==(w,hgt)
-        post(h,512,0,100,2);post(h,512,0,200,125);shot(h,'strip')
-        post(h,522,-120<<16);shot(h,'scrolled')
-        post(h,513,0,60,120);time.sleep(.15);assert '3.glb' in title(h),title(h)
-        post(h,513,0,45,57);time.sleep(.15);assert 'Кольцо' in title(h),title(h)
+        hover_panel(h,200,125);shot(h,'strip')
+        hover_panel(h,200,125);post(h,522,-120<<16);shot(h,'scrolled')
+        hover_panel(h,60,120);post(h,513,0,60,120);time.sleep(.15);assert '3.glb' in title(h),title(h)
+        hover_panel(h,45,57);post(h,513,0,45,57);time.sleep(.15);assert 'Кольцо' in title(h),title(h)
         shot(h,'folder')
-        post(h,513,0,50,20);time.sleep(.15);assert '1.obj' in title(h)
+        hover_panel(h,50,20);post(h,513,0,50,20);time.sleep(.15);assert '1.obj' in title(h)
         post(h,512,0,500,500)
         for down in (513,516):
             post(h,down,0,500,500);post(h,512,0,680,600);post(h,down+1,0,680,600)

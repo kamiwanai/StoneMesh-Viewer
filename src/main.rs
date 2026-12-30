@@ -43,7 +43,22 @@ unsafe fn start() -> Result<()> {
     let path = std::path::absolute(&path).unwrap_or(path);
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = w!("QuickMeshViewer");
-    let wc = WNDCLASSW {
+    // Resource 1 is the multi-size icon group in assets/QuickMesh.rc.
+    let load_icon = |width, height| -> Result<HICON> {
+        let handle = LoadImageW(
+            instance,
+            PCWSTR(std::ptr::without_provenance(1)),
+            IMAGE_ICON,
+            GetSystemMetrics(width),
+            GetSystemMetrics(height),
+            LR_SHARED,
+        )?;
+        Ok(HICON(handle.0))
+    };
+    let wc = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        hIcon: load_icon(SM_CXICON, SM_CYICON)?,
+        hIconSm: load_icon(SM_CXSMICON, SM_CYSMICON)?,
         lpfnWndProc: Some(proc),
         hInstance: instance,
         lpszClassName: class,
@@ -51,7 +66,7 @@ unsafe fn start() -> Result<()> {
         style: CS_DBLCLKS | CS_HREDRAW | CS_VREDRAW,
         ..Default::default()
     };
-    if RegisterClassW(&wc) == 0 {
+    if RegisterClassExW(&wc) == 0 {
         return Err(Error::from_win32());
     }
     let hwnd = CreateWindowExW(

@@ -1,0 +1,26 @@
+1 ICON "assets/QuickMesh.ico"
+101 RCDATA "THIRD-PARTY.txt"
+
+1 VERSIONINFO
+FILEVERSION @NUMERIC@
+PRODUCTVERSION @NUMERIC@
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "QuickMesh"
+            VALUE "FileVersion", "@VERSION@"
+            VALUE "InternalName", "QuickMesh"
+            VALUE "OriginalFilename", "QuickMesh.exe"
+            VALUE "ProductName", "QuickMesh"
+            VALUE "ProductVersion", "@VERSION@"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
