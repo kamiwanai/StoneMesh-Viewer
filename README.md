@@ -2,6 +2,8 @@
 
 StoneMesh Viewer — портативный просмотрщик моделей FBX, OBJ, GLB и glTF 2.0 для Windows 11 x64. Работает на Rust и Direct3D 11.
 
+![StoneMesh Viewer — модель с текстурой, папки, миниатюры и статистика полигонов](assets/viewer.png)
+
 Репозиторий: [kamiwanai/StoneMesh-Viewer](https://github.com/kamiwanai/StoneMesh-Viewer).
 
 ## Запуск
