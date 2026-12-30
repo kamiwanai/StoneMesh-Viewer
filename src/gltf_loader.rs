@@ -1,4 +1,7 @@
-use crate::model::{self, Image, Model, Part, Vertex, MAX_VERTICES};
+use crate::{
+    i18n::{tr, tr_owned},
+    model::{self, Image, Model, Part, Vertex, MAX_VERTICES},
+};
 use gltf::json;
 use gltf::json::accessor::{ComponentType, Type as AccessorType};
 use gltf::json::validation::Checked;
@@ -81,10 +84,10 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
     model::checkpoint()?;
     let root = gltf.document.as_json();
     if !root.asset.version.starts_with("2.") {
-        return Err("Поддерживается glTF 2.0".into());
+        return Err(tr("Only glTF 2.0 is supported", "Поддерживается glTF 2.0").into());
     }
     if root.buffers.len() > 2048 {
-        return Err("Слишком много буферов".into());
+        return Err(tr("Too many buffers", "Слишком много буферов").into());
     }
     let buffers = load_buffers(root, gltf.blob.as_deref(), parent);
     model::checkpoint()?;
@@ -110,14 +113,15 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
 fn parse(data: &[u8]) -> Result<gltf::Gltf, String> {
     if data.starts_with(b"glTF") {
         if data.len() < 12 {
-            return Err("Повреждённый GLB".into());
+            return Err(tr("Corrupt GLB", "Повреждённый GLB").into());
         }
         let len = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
         if len < 12 || len > data.len() {
-            return Err("Повреждённый GLB".into());
+            return Err(tr("Corrupt GLB", "Повреждённый GLB").into());
         }
     }
-    gltf::Gltf::from_slice_without_validation(data).map_err(|e| format!("Ошибка glTF: {e}"))
+    gltf::Gltf::from_slice_without_validation(data)
+        .map_err(|e| tr_owned(format!("glTF error: {e}"), format!("Ошибка glTF: {e}")))
 }
 
 fn load_buffers(
@@ -137,7 +141,11 @@ fn load_buffers(
                     remaining = left;
                     out.push(Ok(data));
                 }
-                None => out.push(Err("Превышен общий лимит данных".into())),
+                None => out.push(Err(tr(
+                    "Total data limit exceeded",
+                    "Превышен общий лимит данных",
+                )
+                .into())),
             },
             Err(e) => out.push(Err(e)),
         }
@@ -152,28 +160,33 @@ fn load_buffer(
     remaining: usize,
 ) -> Result<(Vec<u8>, usize), String> {
     let byte_len = usize::try_from(buffer.byte_length.0)
-        .map_err(|_| "Некорректная длина буфера".to_string())?;
+        .map_err(|_| tr("Invalid buffer length", "Некорректная длина буфера").to_string())?;
     if byte_len > remaining {
-        return Err("Превышен общий лимит данных".into());
+        return Err(tr("Total data limit exceeded", "Превышен общий лимит данных").into());
     }
     let (mut data, used) = if let Some(uri) = buffer.uri.as_deref() {
         read_uri(uri, parent, remaining)?
     } else {
-        let blob = blob.ok_or_else(|| "Отсутствуют BIN-данные".to_string())?;
+        let blob =
+            blob.ok_or_else(|| tr("Missing BIN data", "Отсутствуют BIN-данные").to_string())?;
         if blob.len() < byte_len {
-            return Err("Некорректный размер буфера".into());
+            return Err(tr("Invalid buffer size", "Некорректный размер буфера").into());
         }
         let mut data = Vec::new();
         data.try_reserve_exact(byte_len)
-            .map_err(|_| "Недостаточно памяти".to_string())?;
+            .map_err(|_| tr("Out of memory", "Недостаточно памяти").to_string())?;
         data.extend_from_slice(&blob[..byte_len]);
         (data, byte_len)
     };
     if data.len() < byte_len {
-        return Err("Буфер меньше заявленной длины".into());
+        return Err(tr(
+            "Buffer is shorter than declared length",
+            "Буфер меньше заявленной длины",
+        )
+        .into());
     }
     if used > remaining {
-        return Err("Превышен общий лимит данных".into());
+        return Err(tr("Total data limit exceeded", "Превышен общий лимит данных").into());
     }
     data.truncate(byte_len);
     Ok((data, used))
@@ -187,7 +200,7 @@ fn read_uri(uri: &str, parent: &Path, limit: usize) -> Result<(Vec<u8>, usize), 
     } else {
         let name = percent_decode_str(uri)?;
         let path = model::resource(parent, &name)
-            .ok_or_else(|| "Недопустимый путь ресурса".to_string())?;
+            .ok_or_else(|| tr("Invalid resource path", "Недопустимый путь ресурса").to_string())?;
         let data = model::read(&path, limit)?;
         let used = data.len();
         Ok((data, used))
@@ -201,7 +214,7 @@ impl<'a> Loader<'a> {
             let scene = root
                 .scenes
                 .get(scene_idx.value())
-                .ok_or_else(|| "Неверный индекс сцены".to_string())?;
+                .ok_or_else(|| tr("Invalid scene index", "Неверный индекс сцены").to_string())?;
             scene.nodes.iter().map(|n| n.value()).collect()
         } else if let Some(scene) = root.scenes.first() {
             scene.nodes.iter().map(|n| n.value()).collect()
@@ -238,27 +251,31 @@ impl<'a> Loader<'a> {
         path: &mut HashSet<usize>,
     ) -> Result<(), String> {
         if depth > MAX_DEPTH {
-            return Err("Слишком глубокая иерархия узлов".into());
+            return Err(tr(
+                "Node hierarchy is too deep",
+                "Слишком глубокая иерархия узлов",
+            )
+            .into());
         }
         if !path.insert(node_index) {
-            return Err("Цикл в иерархии узлов".into());
+            return Err(tr("Cycle in node hierarchy", "Цикл в иерархии узлов").into());
         }
         self.node_visits += 1;
         if self.node_visits > MAX_NODE_VISITS {
-            return Err("Слишком много узлов сцены".into());
+            return Err(tr("Too many scene nodes", "Слишком много узлов сцены").into());
         }
         let root: &'a json::Root = self.root;
         let node = root
             .nodes
             .get(node_index)
-            .ok_or_else(|| "Неверный индекс узла".to_string())?;
+            .ok_or_else(|| tr("Invalid node index", "Неверный индекс узла").to_string())?;
         let local = node_matrix(node);
         let world = mul(parent, &local);
         if let Some(mesh_idx) = node.mesh.as_ref() {
             let mesh = root
                 .meshes
                 .get(mesh_idx.value())
-                .ok_or_else(|| "Неверный индекс меша".to_string())?;
+                .ok_or_else(|| tr("Invalid mesh index", "Неверный индекс меша").to_string())?;
             for prim in &mesh.primitives {
                 self.add_primitive(prim, &world)?;
             }
@@ -283,7 +300,9 @@ impl<'a> Loader<'a> {
             Checked::Valid(json::mesh::Mode::TriangleStrip) => Kind::Strip,
             Checked::Valid(json::mesh::Mode::TriangleFan) => Kind::Fan,
             Checked::Valid(_) => return Ok(()),
-            Checked::Invalid => return Err("Некорректный режим примитива".into()),
+            Checked::Invalid => {
+                return Err(tr("Invalid primitive mode", "Некорректный режим примитива").into())
+            }
         };
         let mat_key = prim.material.as_ref().map(|i| i.value());
         let mat = self.resolve_material(mat_key)?;
@@ -300,13 +319,23 @@ impl<'a> Loader<'a> {
                 }
             }
         }
-        let pos_idx = pos_idx.ok_or_else(|| "У примитива нет POSITION".to_string())?;
+        let pos_idx = pos_idx.ok_or_else(|| {
+            tr(
+                "Primitive has no POSITION attribute",
+                "У примитива нет POSITION",
+            )
+            .to_string()
+        })?;
         let pos_count = accessor_count(self.root, pos_idx)?;
         if pos_count == 0 {
             return Ok(());
         }
         if pos_count > MAX_VERTICES.saturating_add(2) {
-            return Err("Слишком много вершин в источнике".into());
+            return Err(tr(
+                "Too many source vertices",
+                "Слишком много вершин в источнике",
+            )
+            .into());
         }
         let indices_idx = prim.indices.as_ref().map(|i| i.value());
         let index_count = match indices_idx {
@@ -322,17 +351,21 @@ impl<'a> Loader<'a> {
         }
         let out_verts = tris
             .checked_mul(3)
-            .ok_or_else(|| "Слишком много вершин".to_string())?;
+            .ok_or_else(|| tr("Too many vertices", "Слишком много вершин").to_string())?;
         if out_verts > MAX_VERTICES.saturating_sub(self.total_vertices) {
-            return Err("Слишком много вершин".into());
+            return Err(tr("Too many vertices", "Слишком много вершин").into());
         }
         let positions = read_positions(self.root, self.buffers, pos_idx)?;
         if positions.len() != pos_count {
-            return Err("Некорректный аксессор POSITION".into());
+            return Err(tr(
+                "Invalid POSITION accessor",
+                "Некорректный аксессор POSITION",
+            )
+            .into());
         }
         let uvs = if let Some(idx) = uv_idx {
             if accessor_count(self.root, idx)? != pos_count {
-                return Err("Неверное количество UV".into());
+                return Err(tr("Invalid UV count", "Неверное количество UV").into());
             }
             let mut uv = read_uv(self.root, self.buffers, idx)?;
             if let Some([a, b]) = mat.uv_transform {
@@ -342,7 +375,11 @@ impl<'a> Loader<'a> {
                 }
             }
             if uv.len() != pos_count {
-                return Err("Несогласованный аксессор TEXCOORD".into());
+                return Err(tr(
+                    "Mismatched TEXCOORD accessor",
+                    "Несогласованный аксессор TEXCOORD",
+                )
+                .into());
             }
             Some(uv)
         } else {
@@ -381,7 +418,7 @@ impl<'a> Loader<'a> {
         } else {
             part.vertices
                 .try_reserve(vertices.len())
-                .map_err(|_| "Недостаточно памяти".to_string())?;
+                .map_err(|_| tr("Out of memory", "Недостаточно памяти").to_string())?;
             part.vertices.extend(vertices);
         }
         self.total_vertices += out_verts;
@@ -403,10 +440,9 @@ impl<'a> Loader<'a> {
             },
             Some(index) => {
                 let root = self.root;
-                let material = root
-                    .materials
-                    .get(index)
-                    .ok_or_else(|| "Неверный индекс материала".to_string())?;
+                let material = root.materials.get(index).ok_or_else(|| {
+                    tr("Invalid material index", "Неверный индекс материала").to_string()
+                })?;
                 let pbr = &material.pbr_metallic_roughness;
                 let factor = pbr.base_color_factor.0;
                 let tint = [clamp01(factor[0]), clamp01(factor[1]), clamp01(factor[2])];
@@ -518,8 +554,9 @@ fn accessor_count(root: &json::Root, index: usize) -> Result<usize, String> {
     let accessor = root
         .accessors
         .get(index)
-        .ok_or_else(|| "Неверный индекс аксессора".to_string())?;
-    usize::try_from(accessor.count.0).map_err(|_| "Слишком большой аксессор".into())
+        .ok_or_else(|| tr("Invalid accessor index", "Неверный индекс аксессора").to_string())?;
+    usize::try_from(accessor.count.0)
+        .map_err(|_| tr("Accessor is too large", "Слишком большой аксессор").into())
 }
 
 fn accessor_info(
@@ -529,16 +566,20 @@ fn accessor_info(
     let accessor = root
         .accessors
         .get(index)
-        .ok_or_else(|| "Неверный индекс аксессора".to_string())?;
-    let count =
-        usize::try_from(accessor.count.0).map_err(|_| "Слишком большой аксессор".to_string())?;
+        .ok_or_else(|| tr("Invalid accessor index", "Неверный индекс аксессора").to_string())?;
+    let count = usize::try_from(accessor.count.0)
+        .map_err(|_| tr("Accessor is too large", "Слишком большой аксессор").to_string())?;
     let ct = match &accessor.component_type {
         Checked::Valid(g) => g.0,
-        Checked::Invalid => return Err("Некорректный тип компонента".into()),
+        Checked::Invalid => {
+            return Err(tr("Invalid component type", "Некорректный тип компонента").into())
+        }
     };
     let dims = match &accessor.type_ {
         Checked::Valid(t) => *t,
-        Checked::Invalid => return Err("Некорректный тип аксессора".into()),
+        Checked::Invalid => {
+            return Err(tr("Invalid accessor type", "Некорректный тип аксессора").into())
+        }
     };
     Ok((count, ct, dims, accessor))
 }
@@ -551,22 +592,31 @@ fn view_slice<'a>(
     let view = root
         .buffer_views
         .get(view_index)
-        .ok_or_else(|| "Неверный индекс bufferView".to_string())?;
+        .ok_or_else(|| tr("Invalid bufferView index", "Неверный индекс bufferView").to_string())?;
     let data = match buffers.get(view.buffer.value()) {
         Some(Ok(v)) => v,
         Some(Err(e)) => return Err(e.clone()),
-        None => return Err("Неверный индекс буфера".into()),
+        None => return Err(tr("Invalid buffer index", "Неверный индекс буфера").into()),
     };
     let offset = usize::try_from(view.byte_offset.map_or(0, |o| o.0))
-        .map_err(|_| "Слишком большой offset".to_string())?;
-    let len = usize::try_from(view.byte_length.0)
-        .map_err(|_| "Слишком большая длина bufferView".to_string())?;
+        .map_err(|_| tr("Offset is too large", "Слишком большой offset").to_string())?;
+    let len = usize::try_from(view.byte_length.0).map_err(|_| {
+        tr(
+            "bufferView length is too large",
+            "Слишком большая длина bufferView",
+        )
+        .to_string()
+    })?;
     let end = offset
         .checked_add(len)
-        .ok_or_else(|| "Слишком большой bufferView".to_string())?;
-    let slice = data
-        .get(offset..end)
-        .ok_or_else(|| "bufferView выходит за пределы буфера".to_string())?;
+        .ok_or_else(|| tr("bufferView is too large", "Слишком большой bufferView").to_string())?;
+    let slice = data.get(offset..end).ok_or_else(|| {
+        tr(
+            "bufferView exceeds buffer bounds",
+            "bufferView выходит за пределы буфера",
+        )
+        .to_string()
+    })?;
     let stride = view.byte_stride.as_ref().map(|s| s.0).filter(|&s| s != 0);
     Ok((slice, ViewMeta { len, stride }))
 }
@@ -582,17 +632,21 @@ fn check_item_range(
         return Ok(());
     }
     if stride < item_size {
-        return Err("Некорректный шаг данных".into());
+        return Err(tr("Invalid data stride", "Некорректный шаг данных").into());
     }
     let span = stride
         .checked_mul(count - 1)
         .and_then(|x| x.checked_add(item_size))
-        .ok_or_else(|| "Слишком большой аксессор".to_string())?;
+        .ok_or_else(|| tr("Accessor is too large", "Слишком большой аксессор").to_string())?;
     let end = offset
         .checked_add(span)
-        .ok_or_else(|| "Слишком большой аксессор".to_string())?;
+        .ok_or_else(|| tr("Accessor is too large", "Слишком большой аксессор").to_string())?;
     if end > view_len {
-        return Err("Аксессор выходит за пределы bufferView".into());
+        return Err(tr(
+            "Accessor exceeds bufferView bounds",
+            "Аксессор выходит за пределы bufferView",
+        )
+        .into());
     }
     Ok(())
 }
@@ -608,12 +662,12 @@ fn base_layout<'a>(
     if let Some(view_idx) = accessor.buffer_view.as_ref() {
         let (slice, meta) = view_slice(root, buffers, view_idx.value())?;
         let offset = usize::try_from(accessor.byte_offset.map_or(0, |o| o.0))
-            .map_err(|_| "Слишком большой offset".to_string())?;
+            .map_err(|_| tr("Offset is too large", "Слишком большой offset").to_string())?;
         let stride = meta.stride.unwrap_or(item_size);
         check_item_range(offset, stride, count, item_size, meta.len)?;
         Ok(Some((slice, offset, stride)))
     } else if accessor.sparse.is_none() {
-        Err("У аксессора нет bufferView".into())
+        Err(tr("Accessor has no bufferView", "У аксессора нет bufferView").into())
     } else {
         Ok(None)
     }
@@ -626,10 +680,10 @@ fn sparse_layout<'a>(
     accessor_count: usize,
     item_size: usize,
 ) -> Result<SparseLayout<'a>, String> {
-    let count =
-        usize::try_from(sparse.count.0).map_err(|_| "Слишком большой sparse".to_string())?;
+    let count = usize::try_from(sparse.count.0)
+        .map_err(|_| tr("Sparse accessor is too large", "Слишком большой sparse").to_string())?;
     if count > accessor_count {
-        return Err("Некорректный sparse".into());
+        return Err(tr("Invalid sparse accessor", "Некорректный sparse").into());
     }
     if count == 0 {
         return Ok(SparseLayout {
@@ -646,22 +700,34 @@ fn sparse_layout<'a>(
     }
     let idx_ct = match &sparse.indices.component_type {
         Checked::Valid(c) => c.0,
-        Checked::Invalid => return Err("Некорректный тип индексов sparse".into()),
+        Checked::Invalid => {
+            return Err(tr(
+                "Invalid sparse index type",
+                "Некорректный тип индексов sparse",
+            )
+            .into())
+        }
     };
     let idx_size = match idx_ct {
         ComponentType::U8 => 1,
         ComponentType::U16 => 2,
         ComponentType::U32 => 4,
-        _ => return Err("Некорректный тип индексов sparse".into()),
+        _ => {
+            return Err(tr(
+                "Invalid sparse index type",
+                "Некорректный тип индексов sparse",
+            )
+            .into())
+        }
     };
     let (idx_data, idx_meta) = view_slice(root, buffers, sparse.indices.buffer_view.value())?;
     let idx_offset = usize::try_from(sparse.indices.byte_offset.0)
-        .map_err(|_| "Слишком большой offset".to_string())?;
+        .map_err(|_| tr("Offset is too large", "Слишком большой offset").to_string())?;
     let idx_stride = idx_meta.stride.unwrap_or(idx_size);
     check_item_range(idx_offset, idx_stride, count, idx_size, idx_meta.len)?;
     let (val_data, val_meta) = view_slice(root, buffers, sparse.values.buffer_view.value())?;
     let val_offset = usize::try_from(sparse.values.byte_offset.0)
-        .map_err(|_| "Слишком большой offset".to_string())?;
+        .map_err(|_| tr("Offset is too large", "Слишком большой offset").to_string())?;
     let val_stride = val_meta.stride.unwrap_or(item_size);
     check_item_range(val_offset, val_stride, count, item_size, val_meta.len)?;
     Ok(SparseLayout {
@@ -703,7 +769,10 @@ fn read_attribute<const N: usize>(
 ) -> Result<Vec<[f32; N]>, String> {
     let (count, ct, dims, accessor) = accessor_info(root, index)?;
     if dims != expected || ct == ComponentType::U32 {
-        return Err(format!("Некорректный формат {label}: {ct:?} {dims:?}"));
+        return Err(tr_owned(
+            format!("Invalid {label} format: {ct:?} {dims:?}"),
+            format!("Некорректный формат {label}: {ct:?} {dims:?}"),
+        ));
     }
     let size = ct.size();
     let item_size = size * N;
@@ -743,7 +812,7 @@ fn read_attribute<const N: usize>(
     }
     let base = base_layout(root, buffers, accessor, count, item_size)?;
     out.try_reserve_exact(count)
-        .map_err(|_| "Недостаточно памяти".to_string())?;
+        .map_err(|_| tr("Out of memory", "Недостаточно памяти").to_string())?;
     if let Some((slice, offset, stride)) = base {
         for i in 0..count {
             if i % 16384 == 0 {
@@ -758,9 +827,13 @@ fn read_attribute<const N: usize>(
     if let Some(sparse) = accessor.sparse.as_ref() {
         let layout = sparse_layout(root, buffers, sparse, count, item_size)?;
         for k in 0..layout.count {
-            let slot = out
-                .get_mut(layout.index(k))
-                .ok_or_else(|| "Индекс sparse вне аксессора".to_string())?;
+            let slot = out.get_mut(layout.index(k)).ok_or_else(|| {
+                tr(
+                    "Sparse index out of accessor bounds",
+                    "Индекс sparse вне аксессора",
+                )
+                .to_string()
+            })?;
             *slot = decode(layout.value(k, item_size));
         }
     }
@@ -779,7 +852,7 @@ fn read_indices(
             ComponentType::U8 | ComponentType::U16 | ComponentType::U32
         )
     {
-        return Err("Некорректный аксессор индексов".into());
+        return Err(tr("Invalid index accessor", "Некорректный аксессор индексов").into());
     }
     if count == 0 {
         return Ok(Vec::new());
@@ -787,7 +860,7 @@ fn read_indices(
     let item_size = ct.size();
     let mut out = Vec::new();
     out.try_reserve_exact(count)
-        .map_err(|_| "Недостаточно памяти".to_string())?;
+        .map_err(|_| tr("Out of memory", "Недостаточно памяти").to_string())?;
     match base_layout(root, buffers, accessor, count, item_size)? {
         Some((slice, offset, stride)) => {
             for i in 0..count {
@@ -805,7 +878,11 @@ fn read_indices(
         for k in 0..layout.count {
             let i = layout.index(k);
             if i >= count {
-                return Err("Индекс sparse вне аксессора".into());
+                return Err(tr(
+                    "Sparse index out of accessor bounds",
+                    "Индекс sparse вне аксессора",
+                )
+                .into());
             }
             out[i] = decode_index(ct, layout.value(k, item_size));
         }
@@ -824,7 +901,7 @@ fn build_vertices(
 ) -> Result<Vec<Vertex>, String> {
     let mut out = Vec::new();
     out.try_reserve_exact(out_verts)
-        .map_err(|_| "Недостаточно памяти".to_string())?;
+        .map_err(|_| tr("Out of memory", "Недостаточно памяти").to_string())?;
     for t in 0..tris {
         if t % 4096 == 0 {
             model::checkpoint()?;
@@ -842,18 +919,26 @@ fn build_vertices(
         };
         for i in sources {
             let src = match indices {
-                Some(values) => *values
-                    .get(i)
-                    .ok_or_else(|| "Индекс вершины вне диапазона".to_string())?,
-                None => {
-                    u32::try_from(i).map_err(|_| "Слишком много вершин в источнике".to_string())?
-                }
+                Some(values) => *values.get(i).ok_or_else(|| {
+                    tr("Vertex index out of range", "Индекс вершины вне диапазона").to_string()
+                })?,
+                None => u32::try_from(i).map_err(|_| {
+                    tr(
+                        "Too many source vertices",
+                        "Слишком много вершин в источнике",
+                    )
+                    .to_string()
+                })?,
             };
             emit_vertex(&mut out, src, positions, uvs, world)?;
         }
     }
     if out.len() != out_verts {
-        return Err("Внутренняя ошибка триангуляции".into());
+        return Err(tr(
+            "Internal triangulation error",
+            "Внутренняя ошибка триангуляции",
+        )
+        .into());
     }
     Ok(out)
 }
@@ -866,18 +951,26 @@ fn emit_vertex(
     world: &World,
 ) -> Result<(), String> {
     let i = src as usize;
-    let p = *positions
-        .get(i)
-        .ok_or_else(|| "Индекс вершины вне диапазона".to_string())?;
+    let p = *positions.get(i).ok_or_else(|| {
+        tr("Vertex index out of range", "Индекс вершины вне диапазона").to_string()
+    })?;
     let uv = match uvs {
-        Some(values) => *values
-            .get(i)
-            .ok_or_else(|| "Индекс TEXCOORD вне диапазона".to_string())?,
+        Some(values) => *values.get(i).ok_or_else(|| {
+            tr(
+                "TEXCOORD index out of range",
+                "Индекс TEXCOORD вне диапазона",
+            )
+            .to_string()
+        })?,
         None => [0.0, 0.0],
     };
     let pos = transform(world, p);
     if !pos.iter().all(|v| v.is_finite()) || !uv.iter().all(|v| v.is_finite()) {
-        return Err("Некорректные координаты вершины".into());
+        return Err(tr(
+            "Invalid vertex coordinates",
+            "Некорректные координаты вершины",
+        )
+        .into());
     }
     out.push(Vertex { pos, uv, hidden: 0 });
     Ok(())
@@ -986,12 +1079,12 @@ fn is_data_uri(uri: &str) -> bool {
 
 fn parse_data_uri(uri: &str, limit: usize) -> Result<Vec<u8>, String> {
     if !is_data_uri(uri) {
-        return Err("Некорректный data URI".into());
+        return Err(tr("Invalid data URI", "Некорректный data URI").into());
     }
     let rest = &uri[5..];
     let comma = rest
         .find(',')
-        .ok_or_else(|| "Некорректный data URI".to_string())?;
+        .ok_or_else(|| tr("Invalid data URI", "Некорректный data URI").to_string())?;
     let meta = &rest[..comma];
     let payload = &rest[comma + 1..];
     let is_base64 = meta
@@ -1007,7 +1100,7 @@ fn parse_data_uri(uri: &str, limit: usize) -> Result<Vec<u8>, String> {
 fn decode_base64(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.try_reserve((input.len() / 4 * 3).min(limit))
-        .map_err(|_| "Недостаточно памяти".to_string())?;
+        .map_err(|_| tr("Out of memory", "Недостаточно памяти").to_string())?;
     let mut acc = 0u32;
     let mut bits = 0u32;
     let mut syms = 0usize;
@@ -1019,12 +1112,12 @@ fn decode_base64(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         if b == b'=' {
             pads += 1;
             if pads > 2 {
-                return Err("Некорректный base64".into());
+                return Err(tr("Invalid base64", "Некорректный base64").into());
             }
             continue;
         }
         if pads > 0 {
-            return Err("Некорректный base64".into());
+            return Err(tr("Invalid base64", "Некорректный base64").into());
         }
         let v = match b {
             b'A'..=b'Z' => b - b'A',
@@ -1032,7 +1125,7 @@ fn decode_base64(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
             b'0'..=b'9' => b - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            _ => return Err("Некорректный base64".into()),
+            _ => return Err(tr("Invalid base64", "Некорректный base64").into()),
         };
         syms += 1;
         acc = (acc << 6) | v as u32;
@@ -1040,7 +1133,7 @@ fn decode_base64(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         if bits >= 8 {
             bits -= 8;
             if out.len() >= limit {
-                return Err("Превышен общий лимит данных".into());
+                return Err(tr("Total data limit exceeded", "Превышен общий лимит данных").into());
             }
             out.push(((acc >> bits) & 0xff) as u8);
             if bits == 0 {
@@ -1051,7 +1144,7 @@ fn decode_base64(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
         }
     }
     if syms % 4 == 1 || (pads > 0 && !(syms + pads).is_multiple_of(4)) {
-        return Err("Некорректный base64".into());
+        return Err(tr("Invalid base64", "Некорректный base64").into());
     }
     Ok(out)
 }
@@ -1068,16 +1161,18 @@ fn hex_val(b: u8) -> Option<u8> {
 fn percent_decode_bytes(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.try_reserve(input.len().min(limit))
-        .map_err(|_| "Недостаточно памяти".to_string())?;
+        .map_err(|_| tr("Out of memory", "Недостаточно памяти").to_string())?;
     let mut i = 0;
     while i < input.len() {
         let b = input[i];
         let byte = if b == b'%' {
             if i + 2 >= input.len() {
-                return Err("Некорректный %-код".into());
+                return Err(tr("Invalid percent-encoding", "Некорректный %-код").into());
             }
-            let hi = hex_val(input[i + 1]).ok_or_else(|| "Некорректный %-код".to_string())?;
-            let lo = hex_val(input[i + 2]).ok_or_else(|| "Некорректный %-код".to_string())?;
+            let hi = hex_val(input[i + 1])
+                .ok_or_else(|| tr("Invalid percent-encoding", "Некорректный %-код").to_string())?;
+            let lo = hex_val(input[i + 2])
+                .ok_or_else(|| tr("Invalid percent-encoding", "Некорректный %-код").to_string())?;
             i += 3;
             (hi << 4) | lo
         } else {
@@ -1085,7 +1180,7 @@ fn percent_decode_bytes(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
             b
         };
         if out.len() >= limit {
-            return Err("Превышен общий лимит данных".into());
+            return Err(tr("Total data limit exceeded", "Превышен общий лимит данных").into());
         }
         out.push(byte);
     }
@@ -1094,7 +1189,7 @@ fn percent_decode_bytes(input: &[u8], limit: usize) -> Result<Vec<u8>, String> {
 
 fn percent_decode_str(uri: &str) -> Result<String, String> {
     let bytes = percent_decode_bytes(uri.as_bytes(), uri.len())?;
-    String::from_utf8(bytes).map_err(|_| "Некорректный URI".into())
+    String::from_utf8(bytes).map_err(|_| tr("Invalid URI", "Некорректный URI").into())
 }
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-use crate::model::*;
+use crate::{i18n::tr, model::*};
 use std::{mem::size_of, ptr::null};
 use windows::{
     core::*,
@@ -39,7 +39,9 @@ pub struct Batch {
 pub struct Scene {
     batches: Vec<Batch>,
     pub bytes: usize,
-    pub stats: String,
+    pub faces: usize,
+    pub quads: Option<usize>,
+    pub triangles: usize,
     pub fit: f32,
 }
 #[derive(Clone, Copy)]
@@ -417,7 +419,11 @@ pub fn normalize(m: &mut Model) -> std::result::Result<f32, String> {
     let mut hi = [f32::MIN; 3];
     m.parts.retain(|p| !p.vertices.is_empty());
     if m.parts.is_empty() || m.parts.len() > 8192 {
-        return Err("Нет геометрии или слишком много материалов".into());
+        return Err(tr(
+            "No geometry or too many materials",
+            "Нет геометрии или слишком много материалов",
+        )
+        .into());
     }
     for (idx, v) in m.parts.iter().flat_map(|p| &p.vertices).enumerate() {
         if idx % 16384 == 0 {
@@ -426,7 +432,7 @@ pub fn normalize(m: &mut Model) -> std::result::Result<f32, String> {
         for i in 0..3 {
             let n = v.pos[i];
             if !n.is_finite() || n.abs() > 1e30 {
-                return Err("Некорректные координаты".into());
+                return Err(tr("Invalid coordinates", "Некорректные координаты").into());
             }
             lo[i] = lo[i].min(n);
             hi[i] = hi[i].max(n);
@@ -436,7 +442,7 @@ pub fn normalize(m: &mut Model) -> std::result::Result<f32, String> {
     let mut extent = 0f32;
     let span = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
     if span < 1e-30 {
-        return Err("Пустая геометрия".into());
+        return Err(tr("Empty geometry", "Пустая геометрия").into());
     }
     for (idx, v) in m.parts.iter_mut().flat_map(|p| &mut p.vertices).enumerate() {
         if idx % 16384 == 0 {
@@ -460,7 +466,7 @@ pub unsafe fn upload(
     let mut maps = Vec::new();
     for img in m.images.into_iter().take(128) {
         if stale() {
-            return Err("Отменено".into());
+            return Err(tr("Cancelled", "Отменено").into());
         }
         if bytes >= 128 * 1024 * 1024 {
             break;
@@ -483,7 +489,7 @@ pub unsafe fn upload(
         let n = part.vertices.len() * size_of::<Vertex>();
         bytes += n;
         if stale() {
-            return Err("Отменено".into());
+            return Err(tr("Cancelled", "Отменено").into());
         }
         let mut buffer = None;
         d.CreateBuffer(
@@ -507,19 +513,12 @@ pub unsafe fn upload(
             map: part.texture.and_then(|i| maps.get(i)?.clone()),
         });
     }
-    let q = match m.quads {
-        Some(0) if m.faces == m.triangles => "0 (только треугольники)".into(),
-        Some(n) => n.to_string(),
-        None => "н/д (триангуляция)".into(),
-    };
-    let stats = format!(
-        "Грани  {}      Четырёхугольники  {}      Треугольники  {}",
-        m.faces, q, m.triangles
-    );
     Ok(Scene {
         batches,
         bytes,
-        stats,
+        faces: m.faces,
+        quads: m.quads,
+        triangles: m.triangles,
         fit,
     })
 }

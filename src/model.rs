@@ -1,3 +1,4 @@
+use crate::i18n::tr;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -23,7 +24,7 @@ pub fn with_cancel<T>(token: Arc<AtomicBool>, work: impl FnOnce() -> T) -> T {
 }
 pub fn checkpoint() -> Result<(), String> {
     if CANCEL.with_borrow(|token| token.as_ref().is_some_and(|t| t.load(Ordering::Relaxed))) {
-        return Err("Отменено".into());
+        return Err(tr("Cancelled", "Отменено").into());
     }
     Ok(())
 }
@@ -116,7 +117,7 @@ pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let len = f.metadata().map_err(|e| e.to_string())?.len();
     if len > limit as u64 {
-        return Err("Слишком большой файл".into());
+        return Err(tr("File is too large", "Слишком большой файл").into());
     }
     let mut v = Vec::with_capacity(len as usize);
     while v.len() <= limit {
@@ -133,7 +134,7 @@ pub fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
     }
     checkpoint()?;
     if v.len() > limit {
-        return Err("Слишком большой файл".into());
+        return Err(tr("File is too large", "Слишком большой файл").into());
     }
     Ok(v)
 }
@@ -165,11 +166,12 @@ mod tests {
     fn cancelled_jobs_stop_before_io_and_do_not_poison_next_load() {
         let token = Arc::new(AtomicBool::new(true));
         with_cancel(token, || {
-            assert_eq!(read(Path::new("not-a-model"), 100).unwrap_err(), "Отменено");
+            let cancelled = tr("Cancelled", "Отменено");
+            assert_eq!(read(Path::new("not-a-model"), 100).unwrap_err(), cancelled);
             let obj = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3";
             assert_eq!(
                 crate::obj::load(obj, Path::new(".")).unwrap_err(),
-                "Отменено"
+                cancelled
             );
         });
         checkpoint().unwrap();

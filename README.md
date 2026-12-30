@@ -1,63 +1,76 @@
-# StoneMesh Viewer для Windows 11 x64
+# StoneMesh Viewer for Windows 11 x64
 
-StoneMesh Viewer — портативный просмотрщик моделей FBX, OBJ, GLB и glTF 2.0 для Windows 11 x64. Работает на Rust и Direct3D 11.
+StoneMesh Viewer is a portable viewer for FBX, OBJ, GLB, and glTF 2.0 models on Windows 11 x64. It is built with Rust and Direct3D 11.
 
-![StoneMesh Viewer — модель с текстурой, папки, миниатюры и статистика полигонов](assets/viewer.png)
+![StoneMesh Viewer — textured model, folders, thumbnails, and polygon statistics](assets/viewer.png)
 
-Репозиторий: [kamiwanai/StoneMesh-Viewer](https://github.com/kamiwanai/StoneMesh-Viewer).
+Repository: [kamiwanai/StoneMesh-Viewer](https://github.com/kamiwanai/StoneMesh-Viewer).
 
-## Запуск
+## Running
 
-Скачайте `StoneMeshViewer.exe` из [раздела Releases](https://github.com/kamiwanai/StoneMesh-Viewer/releases) и запустите его. Достаточно одного EXE. Установка и регистрация в Windows не требуются. Модель можно выбрать в диалоге или перетащить из Проводника на значок EXE.
+Download `StoneMeshViewer.exe` from [Releases](https://github.com/kamiwanai/StoneMesh-Viewer/releases) and run it. The single EXE is all you need. No installation or Windows registration is required. Pick a model in the dialog or drag one from Explorer onto the EXE icon.
 
-Для открытия из Проводника нажмите правой кнопкой на модель, выберите «Открыть с помощью» и укажите `StoneMeshViewer.exe`. Если хотите сохранить текущую программу по умолчанию, выберите «Только один раз». После необязательной регистрации из раздела ниже в контекстном меню появляется отдельный пункт «Открыть в StoneMesh Viewer».
+By default, the interface follows the Windows display language automatically at every launch: Russian on Russian-language Windows, English on every other system. You can override the language in Settings.
 
-Программа читает модели в текущей папке по естественному порядку имён. Листание за последней моделью возвращает к первой. Камера кадрирует каждую новую сцену. Можно передать путь к файлу или папке первым аргументом.
+To open a model from Explorer, right-click it, choose **Open with**, and select `StoneMeshViewer.exe`. Choose **Just once** if you want to keep your current default app. After the optional registration described below, a separate **Open in StoneMesh Viewer** entry appears in the context menu.
+
+The app lists models in the current folder in natural filename order. Moving past the last model wraps around to the first. The camera frames every new scene. You can pass a file or folder path as the first argument.
 
 ```powershell
 .\StoneMeshViewer.exe 'D:\Models\Модель 01.glb'
 .\StoneMeshViewer.exe 'D:\Models'
 ```
 
-| Управление | Действие |
+| Control | Action |
 |---|---|
-| ← и →, колесо над сценой | Предыдущая или следующая модель. Стрелку можно удерживать |
-| Ctrl + колесо | Масштаб. Обычное колесо оставлено для листания |
-| Перетаскивание ЛКМ / ПКМ | Вращение / сдвиг |
-| Мышь у верхней кромки | Показать путь, подпапки и ленту. Увести мышь вниз, чтобы скрыть |
-| Колесо над лентой / строкой папок | Прокрутить модели / подпапки |
-| Щелчок по миниатюре, папке или «Вверх» | Открыть модель или сменить каталог |
-| Ctrl + O или «Открыть…» | Выбрать другой файл |
-| C | Показать или скрыть рёбра полигонов поверх модели |
-| V | Переключить материалы с текстурами и серый вид |
-| Двойной щелчок по сцене | Переключить полноэкранный и оконный режим |
-| Esc или × в правом верхнем углу панели | Закрыть StoneMesh Viewer. В полном экране можно щёлкнуть прямо в углу экрана |
+| Left and Right arrows, wheel over the scene | Previous or next model. The arrow keys can be held down |
+| Ctrl + wheel | Zoom. The plain wheel is reserved for browsing |
+| Drag with LMB / RMB | Orbit / pan |
+| Mouse near the top edge | Show the path, subfolders, and filmstrip. Move the mouse down to hide them |
+| Wheel over the filmstrip / folder row | Scroll models / subfolders |
+| Click a thumbnail, folder, or Up | Open a model or change directory |
+| Click the gear in the top panel | Open Settings: polygon edges, textures, and interface language |
+| Ctrl + O or Open… | Choose another file |
+| C | Show or hide polygon edges over the model |
+| V | Toggle textured materials and the grey view |
+| Double-click the scene | Toggle between fullscreen and windowed mode |
+| Esc or × in the top-right corner of the panel | Close StoneMesh Viewer. In fullscreen, click directly in the screen corner |
 
-Счётчики граней, четырёхугольников и треугольников всегда видны в левом нижнем углу. В режиме C для OBJ и FBX показаны контуры исходных полигонов без вспомогательных диагоналей, для GLB и glTF — рёбра треугольников.
+Face, quad, and triangle counters are always visible in the lower-left corner. In C mode, OBJ and FBX show the outlines of the original polygons without helper diagonals, while GLB and glTF show triangle edges.
 
-C и V действуют до следующего переключения в этом сеансе. Для OBJ и FBX считаются полигоны до триангуляции, включая экземпляры. В glTF и GLB исходные квады неизвестны. Для них выводится «н/д» и число треугольников сцены. Серые миниатюры строятся отдельно от текстур. Крестик внутри миниатюры отмечает ошибку, многоточие означает ожидание.
+C and V take effect immediately and are saved with the other settings. For OBJ and FBX, polygons are counted before triangulation, including instances. In glTF and GLB, the original quads are unknown, so the viewer shows `n/a (triangulated)` and the scene triangle count. Grey thumbnails are rendered separately from textures. An × inside a thumbnail marks an error, and an ellipsis means loading.
 
-При переходе на 10-ю модель сначала запускается загрузка 10-й, затем 9-й и 11-й. Следующий приоритет получают видимые миниатюры, затем остальные соседи по расстоянию. Уже начатая загрузка нужного соседа продолжается. Устаревшие результаты отбрасываются. Вызов стороннего декодера, который уже начался, иногда приходится дождаться в его потоке.
+The gear icon in the top-right of the panel opens a small Settings popup:
 
-## Регистрация и удаление
+![StoneMesh Viewer Settings popup](assets/settings.png)
 
-Если у вас есть исходники, можно добавить StoneMesh Viewer в список «Открыть с помощью» и отдельным пунктом «Открыть в StoneMesh Viewer» в контекстное меню для текущего пользователя. Расположите EXE в `dist` и выполните нужную команду в PowerShell из корня проекта.
+- **Polygon edges** and **Textures** mirror C and V and apply immediately.
+- **Language** switches between **System** (follow the Windows display language), **English**, and **Русский**.
+- Changes are applied immediately and saved automatically to `%APPDATA%\StoneMeshViewer\settings.ini`. Press Esc or × to close the popup.
+
+When moving to the 10th model, the 10th starts loading first, followed by the 9th and 11th. Visible thumbnails get the next priority, then the remaining neighbors in distance order. A load already in progress for a needed neighbor continues. Obsolete results are discarded. A call to a third-party decoder that has already started sometimes has to finish on its worker thread.
+
+## Registration and removal
+
+If you have the source tree, you can add StoneMesh Viewer to the **Open with** list and add a separate **Open in StoneMesh Viewer** entry to the context menu for the current user. Place the EXE in `dist` and run the needed PowerShell command from the project root.
 
 ```powershell
-.\OpenWith.ps1 Check     # Проверить наличие в списке Windows и текущий обработчик
-.\OpenWith.ps1 Remove    # Удалить регистрацию StoneMesh Viewer
-.\OpenWith.ps1 Install   # Зарегистрировать повторно
+.\OpenWith.ps1 Check     # Check Windows registration and the current handler
+.\OpenWith.ps1 Remove    # Remove the StoneMesh Viewer registration
+.\OpenWith.ps1 Install   # Register again
 ```
 
-Сценарий использует только ветку `HKCU\Software\Classes\Applications\StoneMeshViewer.exe` и ключи `HKCU\Software\Classes\SystemFileAssociations\<расширение>\shell\StoneMeshViewer` для `.fbx`, `.obj`, `.glb` и `.gltf`. Он сохраняет путь к EXE и удаляет собственные значения, совпадающие с ожидаемыми. Оставьте рядом папку `tools` с проверкой Windows Shell. Перед переносом или удалением проекта сначала выполните Remove из старого каталога. Затем можно удалить файлы приложения. Администратор, замена программы по умолчанию и расширение миниатюр Windows не требуются.
+The script uses only the `HKCU\Software\Classes\Applications\StoneMeshViewer.exe` branch and the `HKCU\Software\Classes\SystemFileAssociations\<extension>\shell\StoneMeshViewer` keys for `.fbx`, `.obj`, `.glb`, and `.gltf`. It stores the path to the EXE and removes only its own values when they match the expected values. Keep the `tools` folder with the Windows Shell check next to it. Before moving or deleting the project, run Remove from the old location first. Then you can delete the application files. Administrator rights, changing the default app, and Windows thumbnail extensions are not required.
 
-Команда в реестре указывает прямо на `dist\StoneMeshViewer.exe`. После пересборки достаточно заменить этот файл — Проводник запустит свежий бинарник без переустановки. Если перенести проект в другой каталог, выполните Remove из старого места и Install из нового.
+The context-menu label follows the Windows UI language when the script runs: **Open in StoneMesh Viewer** in English or **Открыть в StoneMesh Viewer** in Russian.
 
-В Windows 11 отдельный пункт «Открыть в StoneMesh Viewer» находится в классическом контекстном меню — раскройте «Показать дополнительные параметры». Пункт в новом основном меню Windows 11 требует упакованного приложения MSIX с `IExplorerCommand` и подписи, поэтому здесь не используется: регистрация остаётся портативной и обновляется заменой одного EXE.
+The registry command points directly to `dist\StoneMeshViewer.exe`. After rebuilding, just replace that file—Explorer launches the fresh binary without reinstalling. If you move the project to another directory, run Remove from the old location and Install from the new one.
 
-## Сборка из исходников
+On Windows 11, the separate **Open in StoneMesh Viewer** entry appears in the classic context menu—choose **Show more options** to see it. An entry in the new main Windows 11 menu requires a packaged MSIX app with `IExplorerCommand` and signing, so it is not used here: registration stays portable and is updated by replacing a single EXE.
 
-Для сборки на Windows x64 нужны Rust GNU и `llvm-rc.exe` из LLVM в PATH. Скрипт сборки использует также системный `cvtres.exe` из .NET Framework 4.x. Эти инструменты нужны только разработчику.
+## Building from source
+
+A Windows x64 build requires Rust GNU and `llvm-rc.exe` from LLVM on PATH. The build script also uses the system `cvtres.exe` from .NET Framework 4.x. These tools are needed only by the developer.
 
 ```powershell
 rustup toolchain install stable-x86_64-pc-windows-gnu
@@ -67,16 +80,16 @@ New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item .\target\release\StoneMeshViewer.exe .\dist\StoneMeshViewer.exe
 ```
 
-Иконка в десяти размерах, сведения о версии и уведомления о сторонних компонентах встраиваются в EXE. Готовый файл `assets/StoneMeshViewer.ico` входит в репозиторий. Чтобы пересоздать его из `assets/232.png`, выполните `.\tools\Make-Icon.ps1` перед сборкой.
+An icon in ten sizes, version information, and third-party notices are embedded into the EXE. The finished `assets/StoneMeshViewer.ico` is included in the repository. To recreate it from `assets/232.png`, run `.\tools\Make-Icon.ps1` before building.
 
-Для проверки интерфейса нужны Python и Pillow. Запустите `python tools/samples.py`, затем `python tools/check.py` и `python tools/jump.py`. Тесты создают примеры в `fixtures` и сохраняют результаты в `logs`.
+UI checks require Python and Pillow. Run `python tools/samples.py`, then `python tools/check.py` and `python tools/jump.py`. The tests generate samples in `fixtures` and save results in `logs`.
 
-## Ограничения
+## Limitations
 
-- Статический вид, аппаратный Direct3D 11 уровня 11_0. Отображается основной цвет и диффузная текстура. Нет анимации, деформации скелета, полного PBR и корректной сортировки полупрозрачных поверхностей. V помогает рассмотреть форму.
-- FBX поддерживается в пределах возможностей fbx-rs. Для некоторых не-ASCII свойств используется повторный разбор с заменой символов в копии метаданных. Специальные узлы с именами текстур сохраняются. У OBJ вогнутые многоугольники могут отображаться неточно. Поддерживаются квантованные координаты и UV (KHR_mesh_quantization), преобразования основной карты (KHR_texture_transform) и WebP (EXT_texture_webp). Draco и Meshopt не поддерживаются.
-- Модель до 256 МиБ, до 12 млн вершин после разворачивания. Сверх лимита возможны неполная геометрия OBJ/FBX или отказ. Внешние ресурсы ищутся по относительным локальным путям. Декодер WebP встроен. Для остальных форматов изображений используются кодеки Windows WIC. Ограничения для одного изображения составляют 64 МиБ входных данных и 70 млн пикселей. При загрузке максимальная сторона уменьшается до 2048 пикселей. Пропущенная карта оставляет геометрию видимой.
-- Четыре потока загрузки. Два зарезервированы для выбора модели, включая повторный переход во время загрузки. Остальные готовят соседей и миниатюры. Кэш готовых сцен ограничен 32 записями и 512 МиБ по расчётному размеру буферов и текстур. Временная память декодеров, драйвера и до 256 миниатюр учитывается отдельно. Чтение каталога и сортировка синхронные. На очень больших каталогах, моделях или медленном накопителе возможны задержки.
-- Программа не пишет в папку моделей. Для недоверенных файлов остаются риски ошибок парсеров и расхода ресурсов. Изоляции каждого файла в отдельном процессе нет.
+- Static view, hardware Direct3D 11 feature level 11_0. Base color and diffuse textures are displayed. There is no animation, skeletal deformation, full PBR, or correct transparent surface sorting. V helps inspect the shape.
+- FBX support is limited to what fbx-rs can do. For some non-ASCII properties, a metadata copy is reparsed with characters replaced. Dedicated texture filename nodes are preserved. Concave OBJ polygons may display inaccurately. Quantized coordinates and UVs (`KHR_mesh_quantization`), base texture transforms (`KHR_texture_transform`), and WebP (`EXT_texture_webp`) are supported. Draco and Meshopt are not supported.
+- Model limit is 256 MiB and 12 million vertices after expansion. Above the limit, OBJ/FBX geometry may be incomplete or loading may fail. External resources are resolved through relative local paths. The WebP decoder is built in. Other image formats use Windows WIC codecs. Per-image limits are 64 MiB of input and 70 million pixels. On load, the longest side is scaled down to 2048 pixels. A missing texture leaves the geometry visible.
+- Four loader threads. Two are reserved for the selected model, including repeated navigation during loading. The others prepare neighbors and thumbnails. The ready-scene cache is limited to 32 entries and 512 MiB, estimated from buffer and texture sizes. Temporary decoder and driver memory and up to 256 thumbnails are accounted for separately. Directory reads and sorting are synchronous. Very large directories or models, or slow storage, may cause delays.
+- The app does not write to model folders. Untrusted files still carry parser bugs and resource exhaustion risks. There is no per-file process isolation.
 
-Лицензии зависимостей приведены в [THIRD-PARTY.txt](THIRD-PARTY.txt).
+Dependency licenses are listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).

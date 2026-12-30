@@ -4,7 +4,8 @@ $root = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Classes',$A
 $exe = Join-Path $PSScriptRoot 'dist\StoneMeshViewer.exe'
 $app = 'Applications\StoneMeshViewer.exe'
 $verb = 'StoneMeshViewer'
-$label = 'Открыть в StoneMesh Viewer'
+$labels = @('Open in StoneMesh Viewer','Открыть в StoneMesh Viewer')
+$label = if ([System.Globalization.CultureInfo]::CurrentUICulture.TwoLetterISOLanguageName -eq 'ru') {$labels[1]} else {$labels[0]}
 $cmd = '"' + $exe + '" "%1"'
 $icon = '"' + $exe + '",0'
 $extensions = '.fbx','.obj','.glb','.gltf'
@@ -58,7 +59,7 @@ if($Action -eq 'Remove'){
     foreach($ext in $extensions){
         $vp = VerbPath $ext
         if((Get-SMValue $vp 'StoneMeshViewerOwner') -eq $exe){
-            Remove-SMValue $vp '' $label
+            foreach($knownLabel in $labels){Remove-SMValue $vp '' $knownLabel}
             Remove-SMValue $vp 'Icon' $icon
             Remove-SMValue $vp 'StoneMeshViewerOwner' $exe
             Remove-SMValue "$vp\command" '' $cmd
@@ -75,7 +76,7 @@ foreach($ext in $extensions){
         Default=[StoneMeshViewerRegistration]::Default($ext)
         UserChoice=[Microsoft.Win32.Registry]::GetValue("HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\$ext\UserChoice","ProgId",$null)
         StoneMeshViewer=($handlers -contains $exe)
-        Direct=((Get-SMValue $vp '') -eq $label -and (Get-SMValue "$vp\command" '') -eq $cmd)
+        Direct=(($labels -contains (Get-SMValue $vp '')) -and (Get-SMValue "$vp\command" '') -eq $cmd)
         Blender=(($handlers -match 'blender') -join ';')
     }
 }

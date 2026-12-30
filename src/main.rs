@@ -3,9 +3,12 @@ mod fbx;
 mod fbx_compat;
 mod gltf_loader;
 mod graphics;
+mod i18n;
 mod library;
 mod model;
 mod obj;
+mod settings;
+mod settings_ui;
 mod ui;
 use windows::{
     core::*,
@@ -33,6 +36,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 unsafe fn start() -> Result<()> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+    settings::init();
     let Some(path) = std::env::args_os()
         .nth(1)
         .map(std::path::PathBuf::from)

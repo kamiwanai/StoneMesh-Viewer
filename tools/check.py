@@ -9,6 +9,7 @@ os.chdir(root)
 exe=root/'dist/StoneMeshViewer.exe'
 logs=root/'logs'
 logs.mkdir(exist_ok=True)
+test_appdata=logs/'test-appdata'
 samples=root/'fixtures/Модели 01'
 def title(h):
     s=c.create_unicode_buffer(512);u.GetWindowTextW(h,s,512);return s.value
@@ -36,8 +37,11 @@ def shot(h,name):
     return im
 @contextmanager
 def viewer(path,tag,*,close_with_escape=True,settle=.35):
+    (test_appdata/'StoneMeshViewer').mkdir(parents=True,exist_ok=True)
+    saved=test_appdata/'StoneMeshViewer'/'settings.ini'
+    if saved.exists():saved.unlink()
     with open(logs/(tag+'.txt'),'w')as f:
-        p=sp.Popen([exe,path],stderr=f,env=dict(os.environ,STONEMESH_TRACE='1'))
+        p=sp.Popen([exe,path],stderr=f,env=dict(os.environ,STONEMESH_TRACE='1',APPDATA=str(test_appdata)))
         try:
             for i in range(120):
                 h=u.FindWindowW('StoneMeshViewer',None)

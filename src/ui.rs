@@ -1,6 +1,9 @@
 use crate::{
     graphics::{Camera, Renderer, SIDE},
+    i18n::Lang,
     library::*,
+    settings,
+    settings_ui::{self, CHANGED},
 };
 use std::{
     ffi::OsString,
@@ -19,14 +22,26 @@ use windows::{
 };
 const TILE: i32 = 152;
 const CLOSE_W: i32 = 48;
+const GEAR_W: i32 = 42;
 const HEADER_H: i32 = 42;
+const COUNTER_W: i32 = 130;
 
 fn close_rect(w: i32) -> RECT {
     rect(w - CLOSE_W, 0, CLOSE_W, HEADER_H)
 }
+fn gear_rect(w: i32) -> RECT {
+    rect(w - CLOSE_W - GEAR_W, 0, GEAR_W, HEADER_H)
+}
 fn over_close(w: i32, x: i32, y: i32) -> bool {
     let r = close_rect(w);
     (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+fn over_gear(w: i32, x: i32, y: i32) -> bool {
+    let r = gear_rect(w);
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+fn counter_x(w: i32) -> i32 {
+    w - CLOSE_W - GEAR_W - 8 - COUNTER_W
 }
 unsafe fn draw_close(dc: HDC, w: i32, hover: bool) {
     fill(dc, close_rect(w), if hover { 0x606060 } else { 0x303030 });
@@ -40,6 +55,46 @@ unsafe fn draw_close(dc: HDC, w: i32, hover: bool) {
     SelectObject(dc, old);
     let _ = DeleteObject(pen);
 }
+unsafe fn draw_gear(dc: HDC, w: i32, hover: bool) {
+    let r = gear_rect(w);
+    let background = if hover { 0x383838 } else { 0x181818 };
+    if hover {
+        fill(dc, r, background);
+    }
+    let foreground = if hover { 0xffffff } else { 0xbcbcbc };
+    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let mut points = [POINT::default(); 32];
+    let step = std::f32::consts::TAU / 8.;
+    for tooth in 0..8 {
+        let center = tooth as f32 * step + step * 0.5;
+        let shape = [(-0.30, 6.2), (-0.18, 9.2), (0.18, 9.2), (0.30, 6.2)];
+        for (corner, (offset, radius)) in shape.into_iter().enumerate() {
+            let angle = center + offset * step;
+            points[tooth * 4 + corner] = POINT {
+                x: cx + (angle.cos() * radius).round() as i32,
+                y: cy + (angle.sin() * radius).round() as i32,
+            };
+        }
+    }
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(foreground));
+    let brush = CreateSolidBrush(COLORREF(foreground));
+    let old_pen = SelectObject(dc, pen);
+    let old_brush = SelectObject(dc, brush);
+    let _ = Polygon(dc, &points);
+    let hole_pen = CreatePen(PS_SOLID, 1, COLORREF(background));
+    let hole_brush = CreateSolidBrush(COLORREF(background));
+    let old_hole_pen = SelectObject(dc, hole_pen);
+    let old_hole_brush = SelectObject(dc, hole_brush);
+    let _ = Ellipse(dc, cx - 3, cy - 3, cx + 4, cy + 4);
+    SelectObject(dc, old_hole_pen);
+    SelectObject(dc, old_hole_brush);
+    let _ = DeleteObject(hole_pen);
+    let _ = DeleteObject(hole_brush);
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    let _ = DeleteObject(pen);
+    let _ = DeleteObject(brush);
+}
 const TOP: i32 = 82;
 const BOTTOM: i32 = TOP + 165;
 const WM_MOUSELEAVE: u32 = 0x2a3;
@@ -48,7 +103,7 @@ pub unsafe fn pick(hwnd: HWND) -> Option<PathBuf> {
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as _,
         hwndOwner: hwnd,
-        lpstrFilter: w!("Модели  (*.fbx, *.obj, *.glb, *.gltf)\0*.fbx;*.obj;*.glb;*.gltf\0"),
+        lpstrFilter: Lang::current().filter(),
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as _,
         Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT,
@@ -123,6 +178,7 @@ struct View {
     epoch: Instant,
     pending: Option<(Instant, bool)>,
     font: HFONT,
+    lang: Lang,
 }
 impl View {
     fn visible(&self) -> std::ops::Range<usize> {
@@ -134,6 +190,12 @@ impl View {
     }
     fn plan(&mut self) {
         self.lib.plan(self.idx, self.direction, self.visible())
+    }
+    fn save_view_settings(&self) {
+        settings::update(|s| {
+            s.edges = self.edges;
+            s.textures = self.textures;
+        });
     }
     unsafe fn folder(&mut self, path: PathBuf) {
         let dir = if path.is_dir() {
@@ -226,18 +288,16 @@ impl View {
         let (w, h) = (self.w, self.h);
         let status = match self.lib.get(self.idx) {
             Some(Ok(s)) => {
-                text(dc, rect(6, h - 27, w - 6, 26), &s.stats, false, true);
+                let stats = self.lang.stats(s.faces, s.quads, s.triangles);
+                text(dc, rect(6, h - 27, w - 6, 26), &stats, false, true);
                 None
             }
-            Some(Err(e)) => Some(format!(
-                "{}    /    Не удалось открыть модель    ·    {}",
-                name(&self.lib.files[self.idx]),
-                e
-            )),
-            None if self.lib.files.is_empty() => {
-                Some("Нет моделей в папке. Открыть файл — Ctrl+O".to_owned())
-            }
-            None => Some(format!("Загрузка     {}", name(&self.lib.files[self.idx]))),
+            Some(Err(e)) => Some(
+                self.lang
+                    .failed_to_open(&name(&self.lib.files[self.idx]), e),
+            ),
+            None if self.lib.files.is_empty() => Some(self.lang.no_models().to_owned()),
+            None => Some(self.lang.loading(&name(&self.lib.files[self.idx]))),
         };
         if let Some(s) = status {
             fill(dc, rect(0, 0, w, h), 0);
@@ -246,7 +306,7 @@ impl View {
         if self.panel {
             fill(dc, rect(0, 0, w, BOTTOM), 0x181818);
             let (mx, my) = self.hover;
-            for (x, label) in [(8, "↑  Вверх"), (108, "Открыть…")] {
+            for (x, label) in [(8, self.lang.up()), (108, self.lang.open())] {
                 fill(
                     dc,
                     rect(x, 6, 94, 32),
@@ -258,16 +318,17 @@ impl View {
                 );
                 text(dc, rect(x, 6, 94, 32), label, true, true);
             }
+            let counter_x = counter_x(w);
             text(
                 dc,
-                rect(220, 2, w - 365 - CLOSE_W, 40),
+                rect(220, 2, (counter_x - 8 - 220).max(0), 40),
                 &self.dir.to_string_lossy(),
                 false,
                 true,
             );
             text(
                 dc,
-                rect(w - 140 - CLOSE_W, 2, 130, 40),
+                rect(counter_x, 2, COUNTER_W, 40),
                 &format!(
                     "{}  /  {}",
                     (self.idx + 1).min(self.lib.files.len()),
@@ -276,12 +337,13 @@ impl View {
                 true,
                 false,
             );
+            draw_gear(dc, w, over_gear(w, mx, my));
             draw_close(dc, w, over_close(w, mx, my));
             if self.dirs.is_empty() {
                 text(
                     dc,
                     rect(16, 43, w - 20, 32),
-                    "Нет вложенных папок",
+                    self.lang.no_subfolders(),
                     false,
                     false,
                 )
@@ -381,12 +443,29 @@ impl View {
         SelectObject(dc, old);
     }
     unsafe fn event(&mut self, msg: &MSG) -> bool {
+        if msg.hwnd != self.hwnd {
+            let _ = TranslateMessage(msg);
+            DispatchMessageW(msg);
+            return false;
+        }
         let (x, y) = (
             msg.lParam.0 as i16 as i32,
             (msg.lParam.0 >> 16) as i16 as i32,
         );
         let key = msg.wParam.0 as u16;
         match msg.message {
+            CHANGED => {
+                let saved = settings::get();
+                let previous_lang = self.lang;
+                self.lang = Lang::current();
+                self.edges = saved.edges;
+                self.textures = saved.textures;
+                if self.lang != previous_lang {
+                    self.lib.clear_errors();
+                    self.plan();
+                }
+                return true;
+            }
             DONE => {
                 let mut redraw = false;
                 for (i, ms, full) in self.lib.accept(self.idx) {
@@ -410,8 +489,14 @@ impl View {
                     27 => PostQuitMessage(0),
                     37 => self.step(-1),
                     39 => self.step(1),
-                    67 if first => self.edges = !self.edges,
-                    86 if first => self.textures = !self.textures,
+                    67 if first => {
+                        self.edges = !self.edges;
+                        self.save_view_settings();
+                    }
+                    86 if first => {
+                        self.textures = !self.textures;
+                        self.save_view_settings();
+                    }
                     79 if first && GetKeyState(17) < 0 => {
                         if let Some(p) = pick(self.hwnd) {
                             self.folder(p)
@@ -424,6 +509,10 @@ impl View {
             WM_LBUTTONDOWN if self.panel => {
                 if over_close(self.w, x, y) {
                     PostQuitMessage(0);
+                    return false;
+                }
+                if over_gear(self.w, x, y) {
+                    let _ = settings_ui::open(self.hwnd);
                     return false;
                 }
                 if y < HEADER_H {
@@ -535,6 +624,7 @@ impl View {
 pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
     let epoch = Instant::now();
     let mut renderer = Renderer::new(hwnd)?;
+    let saved = settings::get();
     let mut view = View {
         hwnd,
         lib: Library::new(&renderer.device, hwnd),
@@ -547,8 +637,8 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
         panel: false,
         hover: (-1, -1),
         full: false,
-        edges: false,
-        textures: true,
+        edges: saved.edges,
+        textures: saved.textures,
         cam: Camera::default(),
         drag: 0,
         last: (0, 0),
@@ -559,6 +649,7 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
         epoch,
         pending: None,
         font: CreateFontW(-17, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")),
+        lang: Lang::current(),
     };
     view.toggle();
     let _ = SetForegroundWindow(hwnd);

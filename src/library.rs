@@ -1,5 +1,6 @@
 use crate::{
     graphics::{self, Scene},
+    i18n::tr,
     model,
 };
 use std::{
@@ -88,7 +89,7 @@ fn parse(path: &Path) -> Result<model::Model, String> {
         "obj" => crate::obj::load(&data, dir),
         "fbx" => crate::fbx::load(&data, dir),
         "glb" | "gltf" => crate::gltf_loader::load(&data, dir),
-        _ => Err("Неизвестный формат".into()),
+        _ => Err(tr("Unknown format", "Неизвестный формат").into()),
     }
 }
 struct Task {
@@ -137,7 +138,7 @@ impl Library {
                                 let stale = || task.cancel.load(Relaxed);
                                 let mut m = parse(&task.path)?;
                                 if stale() {
-                                    return Err("Отменено".into());
+                                    return Err(tr("Cancelled", "Отменено").into());
                                 }
                                 let fit = graphics::normalize(&mut m)?;
                                 model::checkpoint()?;
@@ -150,7 +151,9 @@ impl Library {
                                 Ok((scene, preview))
                             })
                         }))
-                        .unwrap_or_else(|_| Err("Ошибка разбора модели".into()));
+                        .unwrap_or_else(|_| {
+                            Err(tr("Model parsing failed", "Ошибка разбора модели").into())
+                        });
                         let ms = start.elapsed().as_secs_f64() * 1000.;
                         if send
                             .send(Completion {
@@ -203,6 +206,10 @@ impl Library {
     }
     pub fn get(&self, idx: usize) -> Option<&Loaded> {
         self.cache.get(&idx)
+    }
+    pub fn clear_errors(&mut self) {
+        self.cache.retain(|_, value| value.is_ok());
+        self.lru.retain(|idx| self.cache.contains_key(idx));
     }
     pub fn plan(&mut self, current: usize, dir: isize, visible: std::ops::Range<usize>) {
         self.queue.clear();

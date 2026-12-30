@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::model::*;
+use crate::{i18n::tr, model::*};
 
 const MTL_LIMIT: usize = 32 * 1024 * 1024;
 
@@ -46,7 +46,11 @@ pub fn load(data: &[u8], parent: &std::path::Path) -> Result<Model, String> {
         builder.obj_line(&logical, parent);
     }
     if builder.faces == 0 {
-        return Err("OBJ не содержит корректных граней".into());
+        return Err(tr(
+            "OBJ contains no valid faces",
+            "OBJ не содержит корректных граней",
+        )
+        .into());
     }
     Ok(builder.finish())
 }
