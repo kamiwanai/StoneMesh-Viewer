@@ -1,4 +1,4 @@
-# Repack the source logo at standard Windows shell and taskbar sizes.
+# Repack the transparent source logo at standard Windows shell and taskbar sizes.
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 $assets = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets'
@@ -13,16 +13,19 @@ try {
     $out.Write([uint16]$sizes.Count)
     $offset = 6 + 16 * $sizes.Count
     foreach ($size in $sizes) {
-        $bitmap = [Drawing.Bitmap]::new($size,$size)
+        $bitmap = [Drawing.Bitmap]::new($size,$size,[Drawing.Imaging.PixelFormat]::Format32bppArgb)
         $g = [Drawing.Graphics]::FromImage($bitmap)
         $png = [IO.MemoryStream]::new()
         try {
             $g.InterpolationMode = [Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
             $g.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
-            # A 1120px square around the logo keeps the full 1028px-wide eye.
-            $g.Clear([Drawing.Color]::FromArgb(9,9,10))
-            $scale = $size / 1120.0
-            $dest = [Drawing.RectangleF]::new(-198*$scale,60*$scale,$src.Width*$scale,$src.Height*$scale)
+            $g.Clear([Drawing.Color]::Transparent)
+            # The eye spans x 246..1274, y 220..785 in the 1536x1024 source.
+            # Fill 90% of the square and center the eye in the icon.
+            $scale = $size * 0.90 / 1028.0
+            $dest = [Drawing.RectangleF]::new(
+                $size/2.0 - 760*$scale, $size/2.0 - 502.5*$scale,
+                $src.Width*$scale, $src.Height*$scale)
             $g.DrawImage($src,$dest)
             $bitmap.Save($png,[Drawing.Imaging.ImageFormat]::Png)
             $bytes = $png.ToArray()
