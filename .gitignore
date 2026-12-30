@@ -3,3 +3,4 @@
 /dist/
 /fixtures/
 /logs/
+__pycache__/

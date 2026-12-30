@@ -1,0 +1,113 @@
+"""Black-box test of the local QuickMesh window. Only post input to the child HWND."""
+import ctypes as c, ctypes.wintypes as wt, subprocess as sp, os, sys,time,statistics,math
+from pathlib import Path
+from contextlib import contextmanager
+u=c.windll.user32
+u.SetProcessDpiAwarenessContext(c.c_void_p(-4))
+root=Path(__file__).resolve().parents[1]
+os.chdir(root)
+exe=root/'dist/QuickMesh.exe'
+logs=root/'logs'
+logs.mkdir(exist_ok=True)
+samples=root/'fixtures/Модели 01'
+def title(h):
+    s=c.create_unicode_buffer(512);u.GetWindowTextW(h,s,512);return s.value
+def post(h,msg,key=0,x=0,y=0):
+    assert u.PostMessageW(h,msg,key,(y<<16)|(x&65535))
+def key(h,k):post(h,256,k)
+def rect(h):
+    r=wt.RECT()
+    u.GetClientRect(h,c.byref(r))
+    return r.right,r.bottom
+def shot(h,name):
+    time.sleep(.25)
+    from PIL import Image
+    w,hgt=rect(h)
+    g=c.windll.gdi32
+    dc=u.GetDC(h); mem=g.CreateCompatibleDC(dc)
+    bm=g.CreateCompatibleBitmap(dc,w,hgt);old=g.SelectObject(mem,bm)
+    assert u.PrintWindow(h,mem,3)
+    buf=c.create_string_buffer(4*w*hgt)
+    assert g.GetBitmapBits(bm,len(buf),buf)==len(buf)
+    im=Image.frombytes("RGB",(w,hgt),buf.raw,"raw","BGRX")
+    g.SelectObject(mem,old);g.DeleteObject(bm);g.DeleteDC(mem);u.ReleaseDC(h,dc)
+    im.save(logs/(name+'.png'))
+    im.thumbnail((1000,620));im.save(logs/(name+'-preview.png'))
+    return im
+@contextmanager
+def viewer(path,tag):
+    with open(logs/(tag+'.txt'),'w')as f:
+        p=sp.Popen([exe,path],stderr=f,env=dict(os.environ,QUICKMESH_TRACE='1'))
+        try:
+            for i in range(120):
+                h=u.FindWindowW('QuickMeshViewer',None)
+                pid=wt.DWORD()
+                if h:u.GetWindowThreadProcessId(h,c.byref(pid))
+                if h and pid.value==p.pid and u.IsWindowVisible(h) and ' — ' in title(h):break
+                time.sleep(.05)
+            else:raise RuntimeError('No viewer '+str(p.poll()))
+            time.sleep(.35)
+            yield h,p
+            key(h,27)
+            assert p.wait(4)==0
+        finally:
+            if p.poll() is None:p.terminate();p.wait()
+def run():
+    with viewer(samples/'Ваза 1.obj','smoke') as (h,p):
+        print(title(h),rect(h))
+        key(h,67);shot(h,'obj')
+        key(h,86);shot(h,'grey')
+        key(h,39);shot(h,'fbx-grey');key(h,86);shot(h,'fbx')
+        post(h,522,-120<<16);shot(h,'glb')
+        post(h,522,120<<16|8);shot(h,'zoom')
+        assert '3.glb' in title(h)
+        key(h,39);shot(h,'gltf')
+        for n in range(5,11):
+            key(h,39);time.sleep(.12)
+            assert f' {n}.' in title(h)
+            if n in [6,9,10]:shot(h,'file'+str(n))
+        w,hgt=rect(h)
+        post(h,515,0,500,500);time.sleep(.2)
+        assert rect(h)[0]<w
+        post(h,515,0,500,500);time.sleep(.2)
+        assert rect(h)==(w,hgt)
+        post(h,512,0,100,2);post(h,512,0,200,125);shot(h,'strip')
+        post(h,522,-120<<16);shot(h,'scrolled')
+        post(h,513,0,60,120);time.sleep(.15);assert '3.glb' in title(h),title(h)
+        post(h,513,0,45,57);time.sleep(.15);assert 'Кольцо' in title(h),title(h)
+        shot(h,'folder')
+        post(h,513,0,50,20);time.sleep(.15);assert '1.obj' in title(h)
+        post(h,512,0,500,500)
+        for down in (513,516):
+            post(h,down,0,500,500);post(h,512,0,680,600);post(h,down+1,0,680,600)
+        shot(h,'moved')
+    events=[s.split() for s in (logs/'smoke.txt').read_text('utf8').splitlines() if s.startswith('shown ')]
+    assert [int(e[2])for e in events[:10]]==list(range(10))
+    assert [e[5]=='true' for e in events[:10]]==[n!=8 for n in range(10)]
+    if (root/'fixtures/Blender').exists():
+        with viewer(root/'fixtures/Blender','binary') as (h,p):
+            key(h,67);shot(h,'binary')
+        assert 'true' in next(s.split()[5] for s in (logs/'binary.txt').read_text('utf8').splitlines() if s.startswith('shown '))
+    print('Smoke OK')
+def dialog():
+    p=sp.Popen([exe])
+    try:
+        for i in range(80):
+            time.sleep(.05)
+            h=0
+            while True:
+                h=u.FindWindowExW(0,h,'#32770',None)
+                if not h:break
+                pid=wt.DWORD()
+                u.GetWindowThreadProcessId(h,c.byref(pid))
+                if pid.value==p.pid:
+                    print('Dialog',title(h))
+                    post(h,16)
+                    assert p.wait(4)==0
+                    return
+        raise RuntimeError('No file dialog')
+    finally:
+        if p.poll() is None:p.terminate();p.wait()
+if __name__=='__main__':
+    dialog()
+    run()
