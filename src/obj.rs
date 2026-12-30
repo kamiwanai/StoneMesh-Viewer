@@ -160,9 +160,11 @@ impl Builder {
                 }
             };
             let vertices = &mut self.parts[index].vertices;
-            vertices.push(face[0]);
-            vertices.push(face[i]);
-            vertices.push(face[i + 1]);
+            vertices.extend(crate::model::polygon_triangle(
+                [face[0], face[i], face[i + 1]],
+                [0, i, i + 1],
+                face.len(),
+            ));
             self.total_vertices += 3;
         }
     }
@@ -182,6 +184,7 @@ impl Builder {
         }
         Some(Vertex {
             pos: self.positions[vertex],
+            hidden: 0,
             uv,
         })
     }
@@ -443,6 +446,8 @@ f -4/-4 -3/-3 -2/-2 -1/-1\r\n";
         assert_eq!(part.vertices[3].pos, [0.0, 0.0, 0.0]);
         assert_eq!(part.vertices[4].pos, [1.0, 1.0, 0.0]);
         assert_eq!(part.vertices[5].pos, [0.0, 1.0, 0.0]);
+        assert_eq!(part.vertices[0].hidden, 2);
+        assert_eq!(part.vertices[3].hidden, 4);
         assert_eq!(part.vertices[0].uv, [0.0, 1.0]);
         assert_eq!(part.vertices[1].uv, [1.0, 1.0]);
         assert_eq!(part.vertices[2].uv, [1.0, 0.0]);

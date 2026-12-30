@@ -19,8 +19,7 @@ struct Targets {
     color: ID3D11Texture2D,
     back: ID3D11Texture2D,
     rt: ID3D11RenderTargetView,
-    direct: ID3D11RenderTargetView,
-    had_overlay: bool,
+
     ds: ID3D11DepthStencilView,
 }
 pub struct Renderer {
@@ -144,6 +143,12 @@ impl Renderer {
                     AlignedByteOffset: 12,
                     ..Default::default()
                 },
+                D3D11_INPUT_ELEMENT_DESC {
+                    SemanticName: s!("HIDDEN"),
+                    Format: DXGI_FORMAT_R32_UINT,
+                    AlignedByteOffset: 20,
+                    ..Default::default()
+                },
             ],
             &vs,
             Some(&mut layout),
@@ -180,7 +185,7 @@ impl Renderer {
         let mut buf = None;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 64,
+                ByteWidth: 80,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                 ..Default::default()
             },
@@ -209,9 +214,7 @@ impl Renderer {
             DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE,
         )?;
         let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
-        let mut direct = None;
-        self.device
-            .CreateRenderTargetView(&back, None, Some(&mut direct))?;
+
         let mut color = None;
         self.device.CreateTexture2D(
             &tex_desc(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET),
@@ -238,8 +241,7 @@ impl Renderer {
             color,
             back,
             rt: rt.unwrap(),
-            direct: direct.unwrap(),
-            had_overlay: false,
+
             ds: ds.unwrap(),
         });
         self.size = (w, h);
@@ -251,7 +253,7 @@ impl Renderer {
         scene: Option<&Scene>,
         cam: Camera,
         textured: bool,
-        overlay: bool,
+        edges: bool,
         paint: impl FnOnce(HDC),
     ) -> Result<()> {
         if self.size != (w, h) || self.targets.is_none() {
@@ -262,13 +264,8 @@ impl Renderer {
             ds,
             color,
             back,
-            direct,
-            had_overlay,
         } = self.targets.as_mut().unwrap();
-        // Copy over all GDI pixels on the next frame, then return to direct drawing.
-        let copy = *had_overlay;
-        *had_overlay = overlay;
-        let rt: &ID3D11RenderTargetView = if copy { rt } else { direct };
+        let rt = &*rt;
         let ds = &*ds;
         let ctx = &self.ctx;
         ctx.OMSetRenderTargets(Some(&[Some(rt.clone())]), ds);
@@ -289,6 +286,7 @@ impl Renderer {
                 row(y, scale / h as f32, cam.y),
                 row(z, 0.27, 0.5),
                 [0.; 4],
+                [if edges { 1. } else { 0. }, 0., 0., 0.],
             ];
             for b in &scene.batches {
                 let map = if textured { b.map.clone() } else { None };
@@ -309,10 +307,8 @@ impl Renderer {
             ctx.IASetVertexBuffers(0, 1, Some(&None), Some(&0), Some(&0));
         }
         ctx.OMSetRenderTargets(None, None);
-        if copy {
-            ctx.CopyResource(&*back, &*color);
-        }
-        if overlay {
+        ctx.CopyResource(&*back, &*color);
+        {
             let surface: IDXGISurface1 = self.swap.GetBuffer(0)?;
             let dc = surface.GetDC(false)?;
             paint(dc);

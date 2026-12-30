@@ -879,7 +879,7 @@ fn emit_vertex(
     if !pos.iter().all(|v| v.is_finite()) || !uv.iter().all(|v| v.is_finite()) {
         return Err("Некорректные координаты вершины".into());
     }
-    out.push(Vertex { pos, uv });
+    out.push(Vertex { pos, uv, hidden: 0 });
     Ok(())
 }
 

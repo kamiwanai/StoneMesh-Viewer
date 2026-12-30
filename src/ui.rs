@@ -111,7 +111,7 @@ struct View {
     panel: bool,
     hover: (i32, i32),
     full: bool,
-    counts: bool,
+    edges: bool,
     textures: bool,
     cam: Camera,
     drag: u32,
@@ -226,10 +226,7 @@ impl View {
         let (w, h) = (self.w, self.h);
         let status = match self.lib.get(self.idx) {
             Some(Ok(s)) => {
-                if self.counts {
-                    fill(dc, rect(15, h - 56, 640.min(w - 30), 40), 0x161616);
-                    text(dc, rect(27, h - 56, w - 48, 40), &s.stats, false, true)
-                }
+                text(dc, rect(6, h - 27, w - 6, 26), &s.stats, false, true);
                 None
             }
             Some(Err(e)) => Some(format!(
@@ -413,7 +410,7 @@ impl View {
                     27 => PostQuitMessage(0),
                     37 => self.step(-1),
                     39 => self.step(1),
-                    67 if first => self.counts = !self.counts,
+                    67 if first => self.edges = !self.edges,
                     86 if first => self.textures = !self.textures,
                     79 if first && GetKeyState(17) < 0 => {
                         if let Some(p) = pick(self.hwnd) {
@@ -550,7 +547,7 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
         panel: false,
         hover: (-1, -1),
         full: false,
-        counts: false,
+        edges: false,
         textures: true,
         cam: Camera::default(),
         drag: 0,
@@ -598,7 +595,7 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
             scene,
             view.cam,
             view.textures,
-            view.panel || view.counts || scene.is_none(),
+            view.edges,
             |dc| view.paint(dc),
         )?;
         if item.is_some() {

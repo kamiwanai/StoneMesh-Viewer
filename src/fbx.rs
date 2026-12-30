@@ -295,6 +295,7 @@ fn make_vertex(
     Some(Vertex {
         pos,
         uv: corner_uv(uv, corner),
+        hidden: 0,
     })
 }
 
@@ -358,7 +359,11 @@ fn emit_node(builder: &mut Builder<'_>, node: &Node, mesh: &Mesh) {
                 }
             }
             if valid {
-                builder.emit_triangle(key, tri);
+                let corners = std::array::from_fn(|k| triangles[base + k] as usize);
+                builder.emit_triangle(
+                    key,
+                    model::polygon_triangle(tri, corners, face.count as usize),
+                );
             }
         }
     }
@@ -502,6 +507,7 @@ Connections: {
         assert_eq!(part.vertices.len(), 6);
         assert_eq!(part.color, [1.0, 0.5, 0.25]);
         assert_eq!(part.vertices[0].pos, [0.1, 0.0, 0.0]);
+        assert!(part.vertices.iter().all(|v| v.hidden.count_ones() == 1));
         assert_eq!(part.vertices[0].uv, [0.0, 1.0]);
         assert_eq!(part.vertices[1].pos, [0.12, 0.0, 0.0]);
         assert_eq!(part.vertices[2].pos, [0.12, 0.02, 0.0]);

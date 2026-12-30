@@ -77,7 +77,17 @@ def run():
     with viewer(samples/'Ваза 1.obj','smoke') as (h,p):
         print(title(h),rect(h))
         check_icon(h)
-        key(h,67);shot(h,'obj')
+        from PIL import ImageChops
+        plain=shot(h,'obj-plain')
+        key(h,67);mesh=shot(h,'obj')
+        w,hgt=plain.size
+        stats=(0,hgt-12,min(180,w),hgt)
+        assert plain.crop(stats).getbbox()
+        assert not ImageChops.difference(plain.crop(stats),mesh.crop(stats)).getbbox()
+        assert ImageChops.difference(plain,mesh).crop((w//3,hgt//3,2*w//3,2*hgt//3)).getbbox()
+        key(h,67);restored=shot(h,'obj-restored')
+        assert not ImageChops.difference(plain,restored).getbbox()
+        key(h,67)
         key(h,86);shot(h,'grey')
         key(h,39);shot(h,'fbx-grey');key(h,86);shot(h,'fbx')
         post(h,522,-120<<16);shot(h,'glb')

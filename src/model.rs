@@ -34,6 +34,22 @@ pub const MAX_VERTICES: usize = 12_000_000;
 pub struct Vertex {
     pub pos: [f32; 3],
     pub uv: [f32; 2],
+    // Bit k hides the triangulation diagonal opposite corner k.
+    pub hidden: u32,
+}
+
+pub fn polygon_triangle(mut tri: [Vertex; 3], corners: [usize; 3], count: usize) -> [Vertex; 3] {
+    let mut hidden = 0;
+    for k in 0..3 {
+        let d = corners[(k + 1) % 3].abs_diff(corners[(k + 2) % 3]);
+        if d != 1 && d != count - 1 {
+            hidden |= 1 << k;
+        }
+    }
+    for v in &mut tri {
+        v.hidden = hidden;
+    }
+    tri
 }
 #[derive(Debug, Default)]
 pub struct Part {
