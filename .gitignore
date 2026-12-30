@@ -3,4 +3,6 @@
 /dist/
 /fixtures/
 /logs/
+/BRIEF.md
+/REPORT.md
 __pycache__/
