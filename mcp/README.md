@@ -28,7 +28,7 @@ Copy-Item .\target\release\StoneMeshMcp.exe .\dist\StoneMeshMcp.exe
 
 The MCP server looks for `StoneMeshViewer.exe` next to `StoneMeshMcp.exe`, then `dist\StoneMeshViewer.exe`, `target\release\StoneMeshViewer.exe`, and `PATH` relative to the working directory. If none is found, set `STONEMESH_EXE`.
 
-The native server uses about 0.6 MB of private working set and about 1 MB of private bytes while idle (Task Manager “Memory” column). Build size is about 1.05 MB. It does not run a browser, Python interpreter, or HTTP server of its own; it talks to the viewer over the loopback API only while handling a tool call and exits when its stdio pipe closes.
+The native server uses about 0.6 MB of private working set and about 1 MB of private bytes while idle (Task Manager “Memory” column). Build size is about 1.05 MB. It does not run a browser, Python interpreter, or HTTP server of its own; by default it talks to the viewer over the loopback API only while handling a tool call, and an explicit opt-in direct stdio transport is also available (see below). It exits when its stdio pipe closes.
 
 ## Quick start without an MCP client
 
@@ -52,9 +52,10 @@ curl.exe http://127.0.0.1:17865/v1/info
 |---|---|
 | `--api` | Start the local HTTP API on `127.0.0.1` (default port `17865`, or `STONEMESH_API_PORT`). |
 | `--api-port <port>` | Use a specific port. Implies `--api`. Also accepts `--api-port=<port>`. |
-| `--headless` | Do not create/show a window or take focus. Implies `--api` unless a port is given. API errors exit with code 1 instead of showing a message box. |
+| `--stdio` | Use the internal framed stdio API instead of HTTP. Opens no listener; cannot be combined with `--api`/`--api-port`. Intended for a parent MCP process that owns stdin/stdout pipes. |
+| `--headless` | Do not create/show a window or take focus. Implies `--api` unless a port is given or `--stdio` is used. API errors exit with code 1 instead of showing a message box. |
 
-Without `--api`/`--headless` the viewer works exactly as before and opens no port.
+Without `--api`/`--headless`/`--stdio` the viewer works exactly as before and opens no port. `--stdio` alone is not an HTTP switch: it reads bounded newline-delimited JSON frames from stdin and writes only framed responses to stdout; diagnostics go to stderr.
 
 ## MCP installation
 
@@ -65,7 +66,8 @@ Environment variables understood by `StoneMeshMcp.exe`:
 | Variable | Default | Purpose |
 |---|---|---|
 | `STONEMESH_EXE` | sibling / auto-detect | Full path to `StoneMeshViewer.exe`. Recommended in client configs. |
-| `STONEMESH_API_PORT` | `17865` | Port for the viewer API. If explicitly set and busy, the tool returns an error. |
+| `STONEMESH_TRANSPORT` | `http` | `http` (default loopback API) or `stdio` (direct child stdin/stdout transport, opt-in). |
+| `STONEMESH_API_PORT` | `17865` | Port for the HTTP viewer API. If explicitly set and busy, the tool returns an error. Ignored with no effect in stdio mode (stale or invalid values do not fail stdio startup). |
 | `STONEMESH_API_URL` | — | Attach to an existing local API URL (`http://127.0.0.1:PORT`). |
 | `STONEMESH_VISIBLE` | `0` | Set to `1` to show the viewer window when the MCP server auto-launches it. Headless by default. |
 | `STONEMESH_IDLE_TIMEOUT` | `60` | Seconds without tool calls before the MCP server stops a viewer it launched. `0` disables idle shutdown. |
@@ -73,7 +75,7 @@ Environment variables understood by `StoneMeshMcp.exe`:
 | `STONEMESH_STARTUP_TIMEOUT` | `20` | Seconds to wait for the viewer API to start. |
 | `STONEMESH_MCP_DEBUG` | `0` | Set to `1` to write diagnostics to stderr (never stdout). |
 
-MCP server CLI options (usually not needed in client configs): `--exe PATH`, `--port PORT`, `--api-url URL`, `--no-launch`, `--show`, `--startup-timeout SEC`, `--max-side PX`, `--idle-seconds SEC`, `--version`, `--help`.
+MCP server CLI options (usually not needed in client configs): `--exe PATH`, `--transport http|stdio`, `--port PORT`, `--api-url URL`, `--no-launch`, `--show`, `--startup-timeout SEC`, `--max-side PX`, `--idle-seconds SEC`, `--version`, `--help`. `--port`, `--api-url` and `--no-launch` are HTTP-only and rejected with `--transport stdio`.
 
 ### OpenCode
 
@@ -175,9 +177,19 @@ Use the same entry in `claude_desktop_config.json` (`%APPDATA%\Claude\claude_des
 - The viewer itself uses much more memory (Direct3D device, loaded geometry and textures), so it only runs while needed: after `STONEMESH_IDLE_TIMEOUT` seconds (default 60) without tool calls, the MCP server stops a viewer it launched. The next tool call starts it again in a fraction of a second. An externally started viewer is never stopped automatically.
 - If the default port `17865` is occupied by an unrelated service and the port was not explicitly configured, the MCP server picks a free local port automatically. If you explicitly set `STONEMESH_API_PORT`/`--port`, a conflict is reported as an error instead.
 - If a viewer is already running with `--api` on the configured port, the MCP server attaches to it and does not own the process.
+- `POST /v1/compare` (used by `compare_models`) requires `--headless`. An attached visible `--api` viewer advertises `compare_available=false`, is left unchanged (read-only capabilities check only), and `compare_models` returns an explicit headless-required error. Use a headless viewer or a separate port; the MCP server's default auto-launch is hidden/headless.
 - When the MCP server exits (stdin closes), it stops only a viewer process it started itself. An externally started visible viewer is left running.
 - Use `close_viewer` to stop a viewer launched by this MCP server. The next tool call that needs it starts a fresh one.
 - For isolated concurrent agent sessions, give each one its own `STONEMESH_API_PORT`; otherwise second sessions attach to the same viewer state.
+
+### Optional direct stdio transport (opt-in)
+
+HTTP remains the default. To make `StoneMeshMcp.exe` launch and talk to its own hidden `StoneMeshViewer.exe` child over direct stdin/stdout pipes without opening a localhost listener, opt in explicitly with `--transport stdio` or `STONEMESH_TRANSPORT=stdio` in that client's environment/arguments. The child is started as `StoneMeshViewer.exe --stdio --headless` (or `--stdio` with `--show`). Multiple MCP sessions using stdio each own an isolated viewer process and do not share or collide on a port.
+
+- Transport frames are newline-delimited bounded JSON objects with positive integer request ids; response ids must match (id `0` is reserved for malformed-frame errors), stale responses from timed-out requests are discarded, and bodies (including PNG screenshots) are base64 in `body_b64` with canonical padding. Request bodies are limited to 1 MiB; responses are limited to 72 MiB (covering the API's 4096x4096 RGBA screenshot worst case with headroom). Malformed or oversized frames return a correlated protocol error; malformed response framing closes the transport. Methods are uppercased like the HTTP parser.
+- The viewer serves the same API paths and `View::api_handle` dispatch/status/content-type/body as HTTP, so all MCP tools, binary headless screenshots and headless `compare_models` keep their contracts. Request timeouts send a cancel frame for the same id; the viewer cancels the in-flight compare token. Stderr is drained separately and never mixed into protocol stdout.
+- EOF on the viewer's stdin (for example when the MCP pipe closes) stops the viewer loop. MCP idle shutdown and `close_viewer` close the owned child's pipes first, wait briefly for EOF, and kill only the process this MCP instance started. An externally attached HTTP viewer is never affected.
+- `--api-url`, `--port`, `--no-launch` and `STONEMESH_API_URL` belong to HTTP mode and are rejected with stdio; `STONEMESH_API_PORT` has no effect in stdio mode. The viewer admits at most two in-flight stdio requests and keeps a request id pending until its response is queued or the transport stops; one response is encoded at a time into a rendezvous output handoff, with a correlated 500 fallback if encoding fails. This transport is opt-in and not yet the default; startup/latency/RAM/CPU comparison with HTTP still requires product-level measurement on the built EXEs.
 
 ## Low-resolution screenshot modes
 
@@ -218,6 +230,7 @@ All tools start the viewer on demand. Errors are returned as normal MCP tool res
 | `scan_folder` | `folder`, `recursive?`, `timeout_ms?` | Scans every model in a folder sequentially (optionally recursive); returns per-model metadata (`file` info, `content_hash`, full `model` info), `failures` with per-model errors, and `duplicate_groups` by content hash. Leaves the viewer on the last opened model. |
 | `contact_sheet` | `folder`, `recursive?`, `columns?`, `resolution?`, `width?`, `height?`, `preset?`, `textures?`, `edges?`, `max_models?`, `output_path?`, `return_image?`, `timeout_ms?` | Renders one thumbnail per model into a single labeled PNG grid (default `thumb` 256×256 tiles, 4 columns, 64 models max). Failed models become labeled error tiles and are listed in `failures`. Returns metadata + optional MCP image content; save with `output_path` + `return_image=false`. |
 | `check_references` | `path` | Checks external sidecar references without modifying files: OBJ `mtllib`/MTL `map_Kd` textures, glTF/GLB external buffers/images (and short buffers), FBX external textures. Returns per-reference `status` (`ok`/`missing`/`invalid`) plus summary counts and `ok`. |
+| `compare_models` | `reference`, `candidate`, `framing?`, `views?`, `passes?`, `size?`, `tile_size?`, `depth_tolerance?`, `color_tolerance?`, `timeout_ms?`, `return_images?` | Thin headless wrapper over `GET /v1/capabilities` + `POST /v1/compare`. Metrics only: no PNG/images (`return_images` must be false) and no file writes. Passes, views, size, tile size, tolerances, and timeout are bounded against viewer capabilities. Returns structured `status` (`complete`/`incomplete`/`cancelled`/`error`), `qa_status`, input identities, frame, per-view metrics, worst tiles, and errors; non-complete results have `isError: true` and are never success. A visible attached viewer is left unchanged and rejected with the headless requirement; only a viewer launched by this MCP server follows the existing idle/close lifecycle. |
 | `close_viewer` | — | Stops a viewer launched by this MCP server; reports when an external viewer was left running. |
 
 ### Camera model
@@ -319,6 +332,8 @@ Enabled with `--api` or `--headless`. Base URL: `http://127.0.0.1:17865` (or the
 | `POST /v1/view` | `{"textures":true,"edges":false}` | Changes live view flags and returns updated info. |
 | `GET /v1/screenshot?...` or `POST /v1/screenshot` | Query parameters or JSON body: `resolution` (`thumb`/`low`/`medium`/`high`, default `low` = 512×512), `width`, `height` (16–4096; 16,777,216 px total max), `preset`, `yaw_deg`, `pitch_deg`, `zoom`, `pan_x`, `pan_y`, `reset_camera`, `textures`, `edges`, `save` (absolute output path) | Without `save`: raw `image/png` (clean model viewport, no UI overlays). With `save`: JSON `{saved,width,height,bytes,mime_type,info}`. Returns `409 model_loading` while loading, `409 no_model` if nothing is open, `422 model_error` if the current model failed. |
 | `POST /v1/check_references` | `{"path":"D:\\Models\\hero.obj"}` | External reference report: `{file, format, ok, missing, invalid, reference_count, references[{kind, name, referenced_by, status, resolved}]}`. `status` is `ok`, `missing`, or `invalid`. Works for OBJ (mtllib/MTL `map_Kd`), glTF/GLB (external buffers/images, short buffers), and FBX (external textures). |
+| `GET /v1/capabilities` | — | Compare contract and limits: `api_version`, `format_version`, `render_version`, `compare_available`, required `--headless` mode, `framing`, `supported_passes`/`unsupported_passes`, `limits` (size, views, passes, tiles, tolerances, time budget), and feature flags (`return_images_supported=false`, `file_writes=false`, `camera_mutation=false`, `window_mutation=false`). |
+| `POST /v1/compare` | `{"reference":"D:\\a.glb","candidate":"D:\\b.glb","framing":"reference","views":[{"yaw_deg":-144,"pitch_deg":23,"zoom":1.27}],"passes":["coverage","depth","base_color"],"size":512,"tile_size":32,"depth_tolerance":0,"color_tolerance":0,"time_budget_ms":20000,"return_images":false}` | Metrics-only headless comparison (visible `--api` returns `409 headless_required`). Response has `schema_version`/`format_version`/`render_version`, `status` (`complete`/`incomplete`/`cancelled`/`error`), `ok`, `qa_status`, `timed_out`, `error`, input identities, frame, per-view metrics/worst tiles, `return_images:false`, `images:[]`, `written_files:[]`. `return_images=true`, unknown passes/framing/fields, and oversized bounds are rejected explicitly. `complete` = HTTP 200; `incomplete` = 422; timed-out `cancelled` = 504; missing D3D11/render failure is structured `incomplete`/`render_failed` with `QA_INCOMPLETE`, never success. |
 
 Notes:
 
@@ -385,9 +400,11 @@ Use `ProxyHandler({})` in local Python clients so system HTTP proxies never inte
 | `400` | `bad_request`, `invalid_json`, `unsupported_path`, `no_directory` | Bad JSON/parameters/path/folder. |
 | `404` | `not_found`, `path_not_found`, `directory_not_found` | Unknown endpoint or missing file/folder. |
 | `405` | `method_not_allowed` | Known endpoint, wrong HTTP method. |
-| `409` | `no_model`, `no_models`, `model_loading` | Nothing open, folder empty, or still loading; retry after loading. |
-| `422` | `model_error` | Current model failed to parse/upload; see `error` text. |
-| `500` | `render_error`, `io_error` | Screenshot rendering/encoding/save failure. |
+| `409` | `no_model`, `no_models`, `model_loading`, `headless_required`, `input_changed`, `cancelled` | Nothing open, folder empty, still loading, visible viewer cannot compare, input file changed during compare, or compare was cancelled; retry/start headless. |
+| `422` | `model_error`, `render_failed`, `incomplete`, `limit_exceeded` | Current model failed to parse/upload, compare render/D3D11 failed, comparison incomplete, or a limit was exceeded; see structured `error`/`qa_status`. |
+| `503` | `busy` | Bounded API queues are full; retry shortly (`Retry-After`). |
+| `504` | `timeout` (structured compare body) | Compare exceeded its time budget; status is `cancelled`, `timed_out:true`, `QA_INCOMPLETE`, never success. |
+| `500` | `render_error`, `io_error`, `response_too_large`, `internal_error` | Screenshot rendering/encoding/save failure. |
 
 ## Troubleshooting
 
@@ -405,5 +422,5 @@ Use `ProxyHandler({})` in local Python clients so system HTTP proxies never inte
 ## Security notes
 
 - The API listens on `127.0.0.1` only and is disabled unless `--api`/`--headless` is passed. It has no authentication or authorization; any local process/user that can reach the loopback port can open local paths and write screenshots through it. Do not expose it through port forwarding or run it on an untrusted multi-user machine while enabled.
-- The viewer and API only read model files; screenshots/contact sheets written through `save`/`output_path`/`output_dir` are the only files created. API `Delete` is not exposed by the HTTP API or MCP. `check_references` only reads and reports; it never modifies or renames files.
-- `StoneMeshMcp.exe` only talks to `http://127.0.0.1` / `localhost` (loopback) and never opens a listening port itself.
+- The viewer and API only read model files; screenshots/contact sheets written through `save`/`output_path`/`output_dir` are the only files created. API `Delete` is not exposed by the HTTP API or MCP. `check_references` only reads and reports; it never modifies or renames files. `compare_models`/`POST /v1/compare` return metrics only (`images:[]`, `written_files:[]`), do not mutate the camera or window, and reject `return_images=true`; compare is headless-only so a user's visible viewer is not used for heavy comparison.
+- In the default HTTP mode `StoneMeshMcp.exe` only talks to `http://127.0.0.1` / `localhost` (loopback); with explicit `--transport stdio` it uses only its own child's stdin/stdout pipes. It never opens a listening port itself.

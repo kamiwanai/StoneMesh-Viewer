@@ -1,12 +1,13 @@
 use crate::{
     json::Json,
     sheet::{self, Tile},
-    Viewer,
+    Viewer, API_TIMEOUT,
 };
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 #[derive(Debug)]
@@ -27,6 +28,33 @@ const MAX_TOOL_TIMEOUT: i64 = 120_000;
 const DEFAULT_RESOLUTION: &str = "low";
 const DEFAULT_VIEWS: [&str; 6] = ["default", "front", "right", "back", "left", "top"];
 
+const COMPARE_FIELDS: [&str; 11] = [
+    "reference",
+    "candidate",
+    "framing",
+    "views",
+    "passes",
+    "size",
+    "tile_size",
+    "depth_tolerance",
+    "color_tolerance",
+    "timeout_ms",
+    "return_images",
+];
+const COMPARE_VIEW_FIELDS: [&str; 5] = ["yaw_deg", "pitch_deg", "zoom", "pan_x", "pan_y"];
+const COMPARE_API_VERSION: i64 = 1;
+const COMPARE_FORMAT_VERSION: i64 = 1;
+const COMPARE_RENDER_VERSION: i64 = 1;
+const COMPARE_HTTP_GRACE_MS: u64 = 10_000;
+// Mirrors the /v1/compare request contract; capabilities cannot advertise
+// per-view camera ranges.
+const COMPARE_PITCH_MIN_DEG: f64 = -89.9;
+const COMPARE_PITCH_MAX_DEG: f64 = 89.9;
+const COMPARE_ZOOM_MIN: f64 = 0.03;
+const COMPARE_ZOOM_MAX: f64 = 80.0;
+const COMPARE_PAN_MAX: f64 = 10.0;
+const COMPARE_DEPTH_TOLERANCE_MAX: f64 = 1_000_000.0;
+
 pub fn has_tool(name: &str) -> bool {
     matches!(
         name,
@@ -42,6 +70,7 @@ pub fn has_tool(name: &str) -> bool {
             | "scan_folder"
             | "contact_sheet"
             | "check_references"
+            | "compare_models"
             | "close_viewer"
     )
 }
@@ -59,6 +88,7 @@ pub fn call(viewer: &mut Viewer, name: &str, args: &Json) -> Result<Json, ToolEr
         "scan_folder" => tool_scan_folder(viewer, args)?,
         "contact_sheet" => tool_contact_sheet(viewer, args)?,
         "check_references" => tool_check_references(viewer, args)?,
+        "compare_models" => tool_compare_models(viewer, args)?,
         "close_viewer" => tool_close_viewer(viewer, args)?,
         _ => return err(format!("Unknown tool: {name}")),
     };
@@ -1271,6 +1301,823 @@ fn tool_check_references(viewer: &mut Viewer, args: &Json) -> Result<Json, ToolE
     Ok(text_result(&result, false))
 }
 
+// ---------------------------------------------------------------- compare_models
+#[derive(Debug)]
+struct CompareCaps {
+    supported_passes: Vec<String>,
+    unsupported_passes: Vec<String>,
+    size_min: i64,
+    size_max: i64,
+    size_default: i64,
+    views_min: i64,
+    views_max: i64,
+    passes_max: i64,
+    tile_size_min: i64,
+    tile_size_max: i64,
+    tile_size_default: i64,
+    max_tiles: i64,
+    color_tolerance_default: i64,
+    color_tolerance_max: i64,
+    depth_tolerance_default: f64,
+    time_budget_ms_min: i64,
+    time_budget_ms_max: i64,
+    time_budget_ms_default: i64,
+}
+
+#[derive(Debug)]
+struct CompareInput {
+    reference: String,
+    candidate: String,
+    framing: String,
+    views: Option<Vec<Json>>,
+    passes: Option<Vec<String>>,
+    size: Option<i64>,
+    tile_size: Option<i64>,
+    depth_tolerance: Option<f64>,
+    color_tolerance: Option<i64>,
+    timeout_ms: Option<i64>,
+}
+
+fn api_error_code(body: &Json) -> Option<&str> {
+    body.get("error")
+        .and_then(|error| error.get("code"))
+        .and_then(Json::as_str)
+}
+
+fn is_busy_response(status: u16, body: &Json) -> bool {
+    status == 503 || api_error_code(body) == Some("busy")
+}
+
+fn busy_error(body: &Json) -> ToolError {
+    let message = body
+        .get("error")
+        .and_then(|error| error.get("message"))
+        .and_then(Json::as_str)
+        .unwrap_or("viewer API is busy");
+    ToolError(format!(
+        "StoneMesh Viewer API is busy: {message}. Retry shortly."
+    ))
+}
+
+fn api_error_response(status: u16, body: &Json, what: &str) -> ToolError {
+    if let Some(error) = body.get("error") {
+        let code = error
+            .get("code")
+            .and_then(Json::as_str)
+            .unwrap_or("http_error");
+        let message = error
+            .get("message")
+            .and_then(Json::as_str)
+            .unwrap_or("no message");
+        return ToolError(format!(
+            "StoneMesh Viewer API {what} error: {message} (HTTP {status}, {code})"
+        ));
+    }
+    ToolError(format!(
+        "StoneMesh Viewer API returned a malformed {what} response (HTTP {status})"
+    ))
+}
+
+fn cap_int(value: &Json, key: &str) -> Result<i64, ToolError> {
+    value.get(key).and_then(Json::as_i64).ok_or_else(|| {
+        ToolError(format!(
+            "malformed or unsupported compare capabilities: missing integer limits.{key}"
+        ))
+    })
+}
+
+fn cap_num(value: &Json, key: &str) -> Result<f64, ToolError> {
+    value
+        .get(key)
+        .and_then(Json::as_f64)
+        .filter(|number| number.is_finite())
+        .ok_or_else(|| {
+            ToolError(format!(
+                "malformed or unsupported compare capabilities: missing finite number limits.{key}"
+            ))
+        })
+}
+
+fn cap_string_list(value: &Json, context: &str) -> Result<Vec<String>, ToolError> {
+    let Json::Arr(items) = value else {
+        return err(format!(
+            "malformed or unsupported compare capabilities: {context} must be an array"
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(text) = item.as_str() else {
+            return err(format!(
+                "malformed or unsupported compare capabilities: {context} entries must be strings"
+            ));
+        };
+        let name = text.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return err(format!(
+                "malformed or unsupported compare capabilities: {context} contains an empty name"
+            ));
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    Ok(out)
+}
+
+fn check_cap_range(
+    name: &str,
+    minimum: i64,
+    default: i64,
+    maximum: i64,
+    lower_bound: i64,
+) -> Result<(), ToolError> {
+    if minimum < lower_bound || maximum < minimum || !(minimum..=maximum).contains(&default) {
+        return err(format!(
+            "malformed compare capabilities: limits.{name} range is inconsistent"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_compare_capabilities(caps: &Json) -> Result<CompareCaps, ToolError> {
+    if !matches!(caps, Json::Obj(_)) {
+        return err("compare capabilities must be a JSON object");
+    }
+    if caps.get("app").and_then(Json::as_str) != Some("StoneMesh Viewer") {
+        return err("unsupported compare capabilities: response is not from StoneMesh Viewer");
+    }
+    for (key, expected) in [
+        ("api_version", COMPARE_API_VERSION),
+        ("format_version", COMPARE_FORMAT_VERSION),
+        ("render_version", COMPARE_RENDER_VERSION),
+    ] {
+        let Some(value) = caps.get(key).and_then(Json::as_i64) else {
+            return err(format!(
+                "malformed compare capabilities: missing integer {key}"
+            ));
+        };
+        if value != expected {
+            return err(format!(
+                "unsupported compare capabilities: viewer reports {key}={value}; this MCP \
+                 supports {key}={expected}. Update StoneMesh Viewer and StoneMeshMcp together."
+            ));
+        }
+    }
+    let compare_available = caps
+        .get("compare_available")
+        .and_then(Json::as_bool)
+        .ok_or_else(|| {
+            ToolError("malformed compare capabilities: missing boolean compare_available".into())
+        })?;
+    let compare_obj = caps.get("compare");
+    if let Some(value) = compare_obj {
+        if !matches!(value, Json::Obj(_)) {
+            return err("malformed compare capabilities: compare must be an object");
+        }
+    }
+    let compare_flag = compare_obj
+        .and_then(|value| value.get("available"))
+        .and_then(Json::as_bool);
+    if !compare_available || compare_flag == Some(false) {
+        let code = compare_obj
+            .and_then(|value| value.get("unavailable_code"))
+            .and_then(Json::as_str);
+        let required = compare_obj
+            .and_then(|value| value.get("required_mode"))
+            .and_then(Json::as_str);
+        if code == Some("headless_required") || required == Some("--headless") {
+            return err(
+                "compare_models requires StoneMesh Viewer in --headless mode. The attached \
+                 visible viewer was left unchanged; start a headless viewer or let StoneMeshMcp \
+                 auto-launch one, then retry.",
+            );
+        }
+        return err(format!(
+            "compare_models is not supported by this viewer: compare_available=false{}",
+            code.map(|code| format!(" ({code})")).unwrap_or_default()
+        ));
+    }
+    let framing = caps
+        .get("framing")
+        .ok_or_else(|| ToolError("malformed compare capabilities: missing framing".into()))?;
+    let framing = cap_string_list(framing, "framing")?;
+    if !framing.iter().any(|item| item == "reference") {
+        return err("unsupported compare capabilities: framing 'reference' is not supported");
+    }
+    let supported_value = caps
+        .get("supported_passes")
+        .or_else(|| caps.get("passes"))
+        .ok_or_else(|| {
+            ToolError("malformed compare capabilities: missing supported_passes".into())
+        })?;
+    let supported_passes = cap_string_list(supported_value, "supported_passes")?;
+    if supported_passes.is_empty() {
+        return err("malformed compare capabilities: supported_passes is empty");
+    }
+    let unsupported_passes = match caps.get("unsupported_passes") {
+        Some(value) if !matches!(value, Json::Null) => {
+            cap_string_list(value, "unsupported_passes")?
+        }
+        _ => Vec::new(),
+    };
+    let limits = caps
+        .get("limits")
+        .filter(|value| matches!(value, Json::Obj(_)))
+        .ok_or_else(|| ToolError("malformed compare capabilities: missing limits object".into()))?;
+    let size_min = cap_int(limits, "size_min")?;
+    let size_max = cap_int(limits, "size_max")?;
+    let size_default = cap_int(limits, "size_default")?;
+    check_cap_range("size", size_min, size_default, size_max, 1)?;
+    let views_min = cap_int(limits, "views_min")?;
+    let views_max = cap_int(limits, "views_max")?;
+    if views_min < 1 || views_max < views_min {
+        return err("malformed compare capabilities: limits.views range is inconsistent");
+    }
+    let passes_max = cap_int(limits, "passes_max")?;
+    if passes_max < 1 {
+        return err("malformed compare capabilities: limits.passes_max must be positive");
+    }
+    let tile_size_min = cap_int(limits, "tile_size_min")?;
+    let tile_size_max = cap_int(limits, "tile_size_max")?;
+    let tile_size_default = cap_int(limits, "tile_size_default")?;
+    check_cap_range(
+        "tile_size",
+        tile_size_min,
+        tile_size_default,
+        tile_size_max,
+        1,
+    )?;
+    let max_tiles = cap_int(limits, "max_tiles")?;
+    if max_tiles < 1 {
+        return err("malformed compare capabilities: limits.max_tiles must be positive");
+    }
+    let color_tolerance_default = cap_int(limits, "color_tolerance_default")?;
+    let color_tolerance_max = cap_int(limits, "color_tolerance_max")?;
+    check_cap_range(
+        "color_tolerance",
+        0,
+        color_tolerance_default,
+        color_tolerance_max,
+        0,
+    )?;
+    let depth_tolerance_default = cap_num(limits, "depth_tolerance_default")?;
+    if !(0.0..=COMPARE_DEPTH_TOLERANCE_MAX).contains(&depth_tolerance_default) {
+        return err(
+            "malformed compare capabilities: limits.depth_tolerance_default is out of range",
+        );
+    }
+    let time_budget_ms_min = cap_int(limits, "time_budget_ms_min")?;
+    let time_budget_ms_max = cap_int(limits, "time_budget_ms_max")?;
+    let time_budget_ms_default = cap_int(limits, "time_budget_ms_default")?;
+    check_cap_range(
+        "time_budget_ms",
+        time_budget_ms_min,
+        time_budget_ms_default,
+        time_budget_ms_max,
+        1,
+    )?;
+    Ok(CompareCaps {
+        supported_passes,
+        unsupported_passes,
+        size_min,
+        size_max,
+        size_default,
+        views_min,
+        views_max,
+        passes_max,
+        tile_size_min,
+        tile_size_max,
+        tile_size_default,
+        max_tiles,
+        color_tolerance_default,
+        color_tolerance_max,
+        depth_tolerance_default,
+        time_budget_ms_min,
+        time_budget_ms_max,
+        time_budget_ms_default,
+    })
+}
+
+fn parse_compare_views(args: &Json) -> Result<Option<Vec<Json>>, ToolError> {
+    let Some(value) = field(args, "views") else {
+        return Ok(None);
+    };
+    let Json::Arr(items) = value else {
+        return err("views must be an array of camera objects");
+    };
+    if items.is_empty() {
+        return err("views must contain at least one camera view");
+    }
+    let mut views = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Json::Obj(fields) = item else {
+            return err(format!(
+                "views[{index}] must be an object with yaw_deg, pitch_deg, zoom, pan_x, pan_y"
+            ));
+        };
+        for (key, _) in fields {
+            if !COMPARE_VIEW_FIELDS.contains(&key.as_str()) {
+                return err(format!("unsupported views[{index}] field: {key}"));
+            }
+        }
+        let mut normalized = Vec::new();
+        for key in COMPARE_VIEW_FIELDS {
+            let Some(value) = field(item, key) else {
+                continue;
+            };
+            let Some(number) = value.as_f64().filter(|number| number.is_finite()) else {
+                return err(format!("views[{index}].{key} must be a finite number"));
+            };
+            match key {
+                "pitch_deg" if !(COMPARE_PITCH_MIN_DEG..=COMPARE_PITCH_MAX_DEG).contains(&number) => {
+                    return err(format!(
+                        "views[{index}].pitch_deg must be between {COMPARE_PITCH_MIN_DEG} and {COMPARE_PITCH_MAX_DEG}"
+                    ))
+                }
+                "zoom" if !(COMPARE_ZOOM_MIN..=COMPARE_ZOOM_MAX).contains(&number) => {
+                    return err(format!(
+                        "views[{index}].zoom must be between {COMPARE_ZOOM_MIN} and {COMPARE_ZOOM_MAX}"
+                    ))
+                }
+                "pan_x" | "pan_y" if !(-COMPARE_PAN_MAX..=COMPARE_PAN_MAX).contains(&number) => {
+                    return err(format!(
+                        "views[{index}].{key} must be between -{COMPARE_PAN_MAX} and {COMPARE_PAN_MAX}"
+                    ))
+                }
+                _ => {}
+            }
+            normalized.push((key.to_owned(), Json::Num(number)));
+        }
+        views.push(Json::Obj(normalized));
+    }
+    Ok(Some(views))
+}
+
+fn parse_compare_passes(args: &Json) -> Result<Option<Vec<String>>, ToolError> {
+    let Some(value) = field(args, "passes") else {
+        return Ok(None);
+    };
+    let Json::Arr(items) = value else {
+        return err("passes must be an array of pass names");
+    };
+    if items.is_empty() {
+        return err("passes must be a non-empty array");
+    }
+    let mut passes = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            return err("passes entries must be strings");
+        };
+        let name = raw.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return err("passes entries must be non-empty pass names");
+        }
+        passes.push(name);
+    }
+    Ok(Some(passes))
+}
+
+fn parse_compare_input(args: &Json) -> Result<CompareInput, ToolError> {
+    expect_args(args)?;
+    let Json::Obj(fields) = args else {
+        unreachable!();
+    };
+    for (name, _) in fields {
+        if !COMPARE_FIELDS.contains(&name.as_str()) {
+            return err(format!("unsupported compare_models field: {name}"));
+        }
+    }
+    let reference = get_required_str(args, "reference")?.to_owned();
+    let candidate = get_required_str(args, "candidate")?.to_owned();
+    let framing = match get_optional_str(args, "framing")? {
+        Some(raw) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if normalized != "reference" {
+                return err(format!(
+                    "unsupported framing: {raw} (only reference is supported)"
+                ));
+            }
+            normalized
+        }
+        None => "reference".to_owned(),
+    };
+    let return_images = get_bool(args, "return_images")?.unwrap_or(false);
+    if return_images {
+        return err(
+            "return_images=true is not supported: compare_models returns metrics only \
+             (no PNG/images) and never writes files",
+        );
+    }
+    let views = parse_compare_views(args)?;
+    let passes = parse_compare_passes(args)?;
+    let size = get_int(args, "size", None, None, None)?;
+    let tile_size = get_int(args, "tile_size", None, None, None)?;
+    let depth_tolerance = match get_number(args, "depth_tolerance")? {
+        Some(value) if !(0.0..=COMPARE_DEPTH_TOLERANCE_MAX).contains(&value) => {
+            return err(format!(
+                "depth_tolerance must be between 0 and {COMPARE_DEPTH_TOLERANCE_MAX}"
+            ))
+        }
+        Some(value) => Some(value),
+        None => None,
+    };
+    let color_tolerance = get_int(args, "color_tolerance", None, None, None)?;
+    let timeout_ms = get_int(args, "timeout_ms", None, None, None)?;
+    Ok(CompareInput {
+        reference,
+        candidate,
+        framing,
+        views,
+        passes,
+        size,
+        tile_size,
+        depth_tolerance,
+        color_tolerance,
+        timeout_ms,
+    })
+}
+
+fn build_compare_request(
+    input: &CompareInput,
+    reference: &str,
+    candidate: &str,
+    caps: &CompareCaps,
+) -> Result<(Json, u64), ToolError> {
+    let size = match input.size {
+        Some(value) => {
+            if !(caps.size_min..=caps.size_max).contains(&value) {
+                return err(format!(
+                    "size must be between {} and {} (viewer capabilities)",
+                    caps.size_min, caps.size_max
+                ));
+            }
+            value
+        }
+        None => caps.size_default,
+    };
+    let passes = match &input.passes {
+        Some(passes) => {
+            if passes.len() as i64 > caps.passes_max {
+                return err(format!(
+                    "passes is limited to {} items by viewer capabilities",
+                    caps.passes_max
+                ));
+            }
+            let mut selected: Vec<String> = Vec::new();
+            for pass in passes {
+                if !caps.supported_passes.iter().any(|item| item == pass) {
+                    let mut message = format!(
+                        "unsupported pass: {pass} (supported: {})",
+                        caps.supported_passes.join(", ")
+                    );
+                    if !caps.unsupported_passes.is_empty() {
+                        message.push_str(&format!(
+                            "; unsupported passes: {}",
+                            caps.unsupported_passes.join(", ")
+                        ));
+                    }
+                    return err(message);
+                }
+                if !selected.iter().any(|existing| existing == pass) {
+                    selected.push(pass.clone());
+                }
+            }
+            selected
+        }
+        None => caps.supported_passes.clone(),
+    };
+    if passes.is_empty() {
+        return err("no comparison passes are supported by the viewer");
+    }
+    let views = match &input.views {
+        Some(views) => {
+            let count = views.len() as i64;
+            if !(caps.views_min..=caps.views_max).contains(&count) {
+                return err(format!(
+                    "views must contain between {} and {} camera views (viewer capabilities)",
+                    caps.views_min, caps.views_max
+                ));
+            }
+            Some(Json::Arr(views.clone()))
+        }
+        None => None,
+    };
+    let tile_size = match input.tile_size {
+        Some(value) => {
+            if !(caps.tile_size_min..=caps.tile_size_max).contains(&value) {
+                return err(format!(
+                    "tile_size must be between {} and {} (viewer capabilities)",
+                    caps.tile_size_min, caps.tile_size_max
+                ));
+            }
+            value
+        }
+        None => caps.tile_size_default,
+    };
+    let columns = (size - 1) / tile_size + 1;
+    let tiles = columns
+        .checked_mul(columns)
+        .ok_or_else(|| ToolError("tile count overflow".into()))?;
+    if tiles > caps.max_tiles {
+        return err(format!(
+            "tile count {tiles} exceeds viewer capabilities max_tiles {}",
+            caps.max_tiles
+        ));
+    }
+    let color_tolerance = match input.color_tolerance {
+        Some(value) => {
+            if !(0..=caps.color_tolerance_max).contains(&value) {
+                return err(format!(
+                    "color_tolerance must be between 0 and {} (viewer capabilities)",
+                    caps.color_tolerance_max
+                ));
+            }
+            value
+        }
+        None => caps.color_tolerance_default,
+    };
+    let depth_tolerance = match input.depth_tolerance {
+        Some(value) => {
+            if !(0.0..=COMPARE_DEPTH_TOLERANCE_MAX).contains(&value) {
+                return err(format!(
+                    "depth_tolerance must be between 0 and {COMPARE_DEPTH_TOLERANCE_MAX}"
+                ));
+            }
+            value
+        }
+        None => caps.depth_tolerance_default,
+    };
+    let time_budget_ms = match input.timeout_ms {
+        Some(value) => {
+            if !(caps.time_budget_ms_min..=caps.time_budget_ms_max).contains(&value) {
+                return err(format!(
+                    "timeout_ms must be between {} and {} ms (viewer capabilities time_budget_ms)",
+                    caps.time_budget_ms_min, caps.time_budget_ms_max
+                ));
+            }
+            value
+        }
+        None => caps.time_budget_ms_default,
+    };
+    let mut fields = vec![
+        ("reference".into(), Json::Str(reference.to_owned())),
+        ("candidate".into(), Json::Str(candidate.to_owned())),
+        ("framing".into(), Json::Str(input.framing.clone())),
+        (
+            "passes".into(),
+            Json::Arr(passes.into_iter().map(Json::Str).collect()),
+        ),
+        ("size".into(), Json::Num(size as f64)),
+        ("tile_size".into(), Json::Num(tile_size as f64)),
+        ("depth_tolerance".into(), Json::Num(depth_tolerance)),
+        ("color_tolerance".into(), Json::Num(color_tolerance as f64)),
+        ("time_budget_ms".into(), Json::Num(time_budget_ms as f64)),
+        ("return_images".into(), Json::Bool(false)),
+    ];
+    if let Some(views) = views {
+        fields.push(("views".into(), views));
+    }
+    Ok((Json::Obj(fields), time_budget_ms as u64))
+}
+
+fn compare_capabilities(viewer: &mut Viewer) -> Result<CompareCaps, ToolError> {
+    match viewer.api_json_status("GET", "/v1/capabilities", None, API_TIMEOUT) {
+        Ok((200, body)) => parse_compare_capabilities(&body),
+        Ok((status, body)) => {
+            if is_busy_response(status, &body) {
+                return Err(busy_error(&body));
+            }
+            if status == 404 && api_error_code(&body) == Some("not_found") {
+                return err(
+                    "This StoneMesh Viewer build does not support GET /v1/capabilities; \
+                     compare_models requires a viewer build with headless compare support. \
+                     Update StoneMesh Viewer and StoneMeshMcp together.",
+                );
+            }
+            Err(api_error_response(status, &body, "capabilities"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn check_compare_response_version(body: &Json, key: &str, expected: i64) -> Result<(), ToolError> {
+    let Some(value) = body.get(key) else {
+        return Ok(());
+    };
+    let Some(version) = value.as_i64() else {
+        return err(format!(
+            "malformed compare response: {key} must be an integer"
+        ));
+    };
+    if version != expected {
+        return err(format!(
+            "unsupported compare response: {key}={version}; this MCP supports {key}={expected}"
+        ));
+    }
+    Ok(())
+}
+
+fn check_compare_identity(
+    body: &Json,
+    key: &str,
+    expected: &str,
+    required: bool,
+) -> Result<(), ToolError> {
+    match body.get(key) {
+        None | Some(Json::Null) => {
+            if required {
+                return err(format!(
+                    "compare response is inconsistent: complete response is missing the {key} identity"
+                ));
+            }
+            Ok(())
+        }
+        Some(Json::Obj(_)) => {
+            let path = body
+                .get(key)
+                .and_then(|value| value.get("path"))
+                .and_then(Json::as_str);
+            if path != Some(expected) {
+                return err(format!(
+                    "compare response {key} path does not match the requested input: \
+                     expected {expected}, got {}",
+                    path.unwrap_or("<missing>")
+                ));
+            }
+            Ok(())
+        }
+        Some(_) => err(format!(
+            "malformed compare response: {key} identity must be an object or null"
+        )),
+    }
+}
+
+fn compare_response_result(
+    status: u16,
+    body: &Json,
+    reference: &str,
+    candidate: &str,
+) -> Result<Json, ToolError> {
+    if is_busy_response(status, body) {
+        return Err(busy_error(body));
+    }
+    let Some(response_status) = body.get("status").and_then(Json::as_str) else {
+        return Err(api_error_response(status, body, "compare"));
+    };
+    let app = body.get("app").and_then(Json::as_str);
+    if app != Some("StoneMesh Viewer") {
+        return err("malformed compare response: response is not from StoneMesh Viewer");
+    }
+    check_compare_response_version(body, "schema_version", COMPARE_FORMAT_VERSION)?;
+    check_compare_response_version(body, "format_version", COMPARE_FORMAT_VERSION)?;
+    check_compare_response_version(body, "render_version", COMPARE_RENDER_VERSION)?;
+    check_compare_response_version(body, "api_version", COMPARE_API_VERSION)?;
+    let ok = body
+        .get("ok")
+        .and_then(Json::as_bool)
+        .ok_or_else(|| ToolError("malformed compare response: missing boolean ok".into()))?;
+    match response_status {
+        "complete" => {
+            if !ok {
+                return err("compare response is inconsistent: status complete but ok is false");
+            }
+            if status != 200 {
+                return err(format!(
+                    "compare response is inconsistent: status complete with HTTP {status}"
+                ));
+            }
+        }
+        "incomplete" | "cancelled" | "error" => {
+            if ok {
+                return err(format!(
+                    "compare response is inconsistent: status {response_status} but ok is true; \
+                     refusing false success"
+                ));
+            }
+        }
+        other => return err(format!("unsupported compare response status: {other}")),
+    }
+    if let Some(qa_status) = body.get("qa_status") {
+        match response_status {
+            "complete" => {
+                if !matches!(qa_status, Json::Null) {
+                    return err(
+                        "compare response is inconsistent: complete response must not report QA_INCOMPLETE",
+                    );
+                }
+            }
+            "incomplete" | "cancelled" => {
+                if qa_status.as_str() != Some("QA_INCOMPLETE") {
+                    return err(format!(
+                        "compare response is inconsistent: status {response_status} requires qa_status QA_INCOMPLETE"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(return_images) = body.get("return_images") {
+        match return_images.as_bool() {
+            Some(false) => {}
+            Some(true) => {
+                return err(
+                    "compare response reported return_images=true; compare_models is metrics-only and does not accept PNG/images",
+                )
+            }
+            None => return err("malformed compare response: return_images must be a boolean"),
+        }
+    }
+    if let Some(images) = body.get("images") {
+        match images {
+            Json::Arr(items) if items.is_empty() => {}
+            Json::Arr(_) => {
+                return err(
+                    "compare response contains images; compare_models is metrics-only and does not accept PNG/images",
+                )
+            }
+            _ => return err("malformed compare response: images must be an array"),
+        }
+    }
+    if let Some(written) = body.get("written_files") {
+        match written {
+            Json::Arr(items) if items.is_empty() => {}
+            Json::Arr(_) => {
+                return err(
+                    "compare response reports written files; compare_models does not write files by default",
+                )
+            }
+            _ => return err("malformed compare response: written_files must be an array"),
+        }
+    }
+    check_compare_identity(body, "reference", reference, response_status == "complete")?;
+    check_compare_identity(body, "candidate", candidate, response_status == "complete")?;
+    match body.get("views") {
+        Some(Json::Arr(views)) => {
+            if response_status == "complete" {
+                if views.is_empty() {
+                    return err(
+                        "compare response is inconsistent: status complete but views is empty",
+                    );
+                }
+                for (index, view) in views.iter().enumerate() {
+                    if view.get("status").and_then(Json::as_str) != Some("complete")
+                        || view.get("ok").and_then(Json::as_bool) != Some(true)
+                    {
+                        return err(format!(
+                            "compare response is inconsistent: complete response has non-complete view {index}"
+                        ));
+                    }
+                }
+            }
+        }
+        None | Some(Json::Null) => {
+            if response_status == "complete" {
+                return err("compare response is inconsistent: status complete without views");
+            }
+        }
+        Some(_) => return err("malformed compare response: views must be an array"),
+    }
+    Ok(text_result(body, response_status != "complete"))
+}
+
+fn tool_compare_models(viewer: &mut Viewer, args: &Json) -> Result<Json, ToolError> {
+    let input = parse_compare_input(args)?;
+    let reference_path = resolve_existing(&input.reference, "reference")?;
+    if !reference_path.is_file() {
+        return err(format!(
+            "reference is not a file: {}",
+            reference_path.display()
+        ));
+    }
+    if !supported_model(&reference_path) {
+        return err(format!(
+            "unsupported file type: {}. Supported models: OBJ, FBX, GLB, glTF.",
+            reference_path.display()
+        ));
+    }
+    let candidate_path = resolve_existing(&input.candidate, "candidate")?;
+    if !candidate_path.is_file() {
+        return err(format!(
+            "candidate is not a file: {}",
+            candidate_path.display()
+        ));
+    }
+    if !supported_model(&candidate_path) {
+        return err(format!(
+            "unsupported file type: {}. Supported models: OBJ, FBX, GLB, glTF.",
+            candidate_path.display()
+        ));
+    }
+    viewer.ensure_started()?;
+    let caps = compare_capabilities(viewer)?;
+    let reference = reference_path.to_string_lossy().into_owned();
+    let candidate = candidate_path.to_string_lossy().into_owned();
+    let (body, time_budget_ms) = build_compare_request(&input, &reference, &candidate, &caps)?;
+    let timeout = Duration::from_millis(time_budget_ms.saturating_add(COMPARE_HTTP_GRACE_MS));
+    let (status, response) = viewer.api_json_status("POST", "/v1/compare", Some(&body), timeout)?;
+    compare_response_result(status, &response, &reference, &candidate)
+}
+
 fn tool_close_viewer(viewer: &mut Viewer, args: &Json) -> Result<Json, ToolError> {
     expect_args(args)?;
     let result = viewer.close_viewer()?;
@@ -1389,5 +2236,322 @@ mod tests {
         assert_eq!(defaults.len(), 6);
         assert!(parse_views(&json_of(r#"{"views":[]}"#)).is_err());
         assert!(parse_views(&json_of(r#"{"views":["nope"]}"#)).is_err());
+    }
+
+    fn compare_capabilities_json() -> Json {
+        json_of(
+            r#"{
+                "app": "StoneMesh Viewer",
+                "version": "0.5.0",
+                "api_version": 1,
+                "format_version": 1,
+                "render_version": 1,
+                "coordinate_origin": "top_left",
+                "framing": ["reference"],
+                "passes": ["coverage", "depth", "base_color", "alpha"],
+                "supported_passes": ["coverage", "depth", "base_color", "alpha"],
+                "unsupported_passes": ["normals", "ids", "uv"],
+                "compare_available": true,
+                "compare_required_mode": "--headless",
+                "compare": {
+                    "endpoint": "/v1/compare",
+                    "available": true,
+                    "required_mode": "--headless",
+                    "unavailable_code": "headless_required"
+                },
+                "features": {
+                    "return_images_default": false,
+                    "return_images_supported": false,
+                    "images_returned": false,
+                    "file_writes": false
+                },
+                "limits": {
+                    "size_min": 16,
+                    "size_max": 1024,
+                    "size_default": 512,
+                    "views_min": 1,
+                    "views_max": 4,
+                    "passes_max": 4,
+                    "tile_size_min": 1,
+                    "tile_size_max": 1024,
+                    "tile_size_default": 32,
+                    "max_tiles": 16384,
+                    "depth_tolerance_default": 0,
+                    "color_tolerance_default": 0,
+                    "color_tolerance_max": 255,
+                    "time_budget_ms_min": 100,
+                    "time_budget_ms_default": 20000,
+                    "time_budget_ms_max": 60000
+                }
+            }"#,
+        )
+    }
+
+    fn complete_compare_body(reference: &str, candidate: &str) -> Json {
+        json_of(&format!(
+            r#"{{
+                "schema_version": 1,
+                "format_version": 1,
+                "render_version": 1,
+                "app": "StoneMesh Viewer",
+                "version": "0.5.0",
+                "api_version": 1,
+                "status": "complete",
+                "ok": true,
+                "qa_status": null,
+                "timed_out": false,
+                "error": null,
+                "reference": {{"path": {}, "format": "glb", "size_bytes": 1, "content_hash": "fnv1a64:01"}},
+                "candidate": {{"path": {}, "format": "glb", "size_bytes": 1, "content_hash": "fnv1a64:01"}},
+                "framing": "reference",
+                "passes": ["coverage"],
+                "size": 512,
+                "return_images": false,
+                "images": [],
+                "written_files": [],
+                "views": [{{"index": 0, "status": "complete", "ok": true}}]
+            }}"#,
+            Json::Str(reference.to_owned()).stringify(),
+            Json::Str(candidate.to_owned()).stringify()
+        ))
+    }
+
+    #[test]
+    fn compare_input_validation_rejects_unbounded_and_unsupported_arguments() {
+        let base = r#""reference":"D:\\ref.glb","candidate":"D:\\cand.glb""#;
+        for (extra, expected) in [
+            (r#","return_images":true"#, "return_images=true"),
+            (r#","framing":"combined""#, "unsupported framing"),
+            (
+                r#","output_path":"D:\\out.png""#,
+                "unsupported compare_models field",
+            ),
+            (r#","views":[{"pitch_deg":90}]"#, "pitch_deg"),
+            (r#","views":[{"unknown":1}]"#, "unsupported views[0] field"),
+            (r#","views":[]"#, "at least one camera view"),
+            (r#","passes":[]"#, "non-empty array"),
+            (r#","depth_tolerance":-1"#, "depth_tolerance"),
+            (r#","size":"big""#, "size must be an integer"),
+        ] {
+            let args = json_of(&format!("{{{base}{extra}}}"));
+            let error = parse_compare_input(&args).unwrap_err();
+            assert!(
+                error.0.contains(expected),
+                "expected {expected:?} in {:?}",
+                error.0
+            );
+        }
+        for bad in [
+            r#"{"reference":"D:\\ref.glb"}"#,
+            r#"{"reference":"","candidate":"D:\\cand.glb"}"#,
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb","views":["front"]}"#,
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb","passes":[1]}"#,
+        ] {
+            assert!(
+                parse_compare_input(&json_of(bad)).is_err(),
+                "accepted {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn compare_request_uses_capability_limits_defaults_and_timeout() {
+        let caps = parse_compare_capabilities(&compare_capabilities_json()).unwrap();
+        let input = parse_compare_input(&json_of(
+            r#"{
+                "reference": "D:\\ref.glb",
+                "candidate": "D:\\cand.glb",
+                "views": [{"yaw_deg": -144, "pitch_deg": 23, "zoom": 1.27}],
+                "passes": ["coverage", "depth"],
+                "size": 256,
+                "color_tolerance": 4,
+                "depth_tolerance": 0.01,
+                "timeout_ms": 1500
+            }"#,
+        ))
+        .unwrap();
+        let (body, budget) =
+            build_compare_request(&input, r"D:\ref.glb", r"D:\cand.glb", &caps).unwrap();
+        assert_eq!(budget, 1500);
+        assert_eq!(
+            body.get("return_images").and_then(Json::as_bool),
+            Some(false)
+        );
+        assert_eq!(body.get("size").and_then(Json::as_i64), Some(256));
+        assert_eq!(body.get("tile_size").and_then(Json::as_i64), Some(32));
+        assert_eq!(
+            body.get("time_budget_ms").and_then(Json::as_i64),
+            Some(1500)
+        );
+        assert_eq!(body.get("color_tolerance").and_then(Json::as_i64), Some(4));
+        assert_eq!(
+            body.get("framing").and_then(Json::as_str),
+            Some("reference")
+        );
+        if let Some(Json::Arr(passes)) = body.get("passes") {
+            assert_eq!(passes.len(), 2);
+        } else {
+            panic!("passes must be an array");
+        }
+        let defaults = parse_compare_input(&json_of(
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb"}"#,
+        ))
+        .unwrap();
+        let (default_body, default_budget) =
+            build_compare_request(&defaults, r"D:\ref.glb", r"D:\cand.glb", &caps).unwrap();
+        assert_eq!(default_budget, 20_000);
+        assert_eq!(default_body.get("size").and_then(Json::as_i64), Some(512));
+        assert_eq!(
+            default_body.get("time_budget_ms").and_then(Json::as_i64),
+            Some(20_000)
+        );
+        if let Some(Json::Arr(passes)) = default_body.get("passes") {
+            assert_eq!(passes.len(), 4);
+        } else {
+            panic!("passes must be an array");
+        }
+        let with_bad_pass = parse_compare_input(&json_of(
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb","passes":["normals"]}"#,
+        ))
+        .unwrap();
+        let error = build_compare_request(&with_bad_pass, r"D:\ref.glb", r"D:\cand.glb", &caps)
+            .unwrap_err();
+        assert!(error.0.contains("unsupported pass: normals"));
+        assert!(error.0.contains("coverage"));
+        let too_big = parse_compare_input(&json_of(
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb","size":2048}"#,
+        ))
+        .unwrap();
+        assert!(build_compare_request(&too_big, r"D:\ref.glb", r"D:\cand.glb", &caps).is_err());
+        let too_small_tiles = parse_compare_input(&json_of(
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb","size":512,"tile_size":1}"#,
+        ))
+        .unwrap();
+        let error = build_compare_request(&too_small_tiles, r"D:\ref.glb", r"D:\cand.glb", &caps)
+            .unwrap_err();
+        assert!(error.0.contains("max_tiles"));
+        let too_many_views = parse_compare_input(&json_of(
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb","views":[{"yaw_deg":1},{"yaw_deg":2},{"yaw_deg":3},{"yaw_deg":4},{"yaw_deg":5}]}"#,
+        ))
+        .unwrap();
+        assert!(
+            build_compare_request(&too_many_views, r"D:\ref.glb", r"D:\cand.glb", &caps).is_err()
+        );
+        let too_slow = parse_compare_input(&json_of(
+            r#"{"reference":"D:\\ref.glb","candidate":"D:\\cand.glb","timeout_ms":90000}"#,
+        ))
+        .unwrap();
+        assert!(build_compare_request(&too_slow, r"D:\ref.glb", r"D:\cand.glb", &caps).is_err());
+        assert!(parse_compare_capabilities(&json_of(
+            r#"{"app":"StoneMesh Viewer","api_version":2,"format_version":1,"render_version":1,"compare_available":true}"#
+        ))
+        .is_err());
+        let headless = parse_compare_capabilities(&json_of(
+            r#"{
+                "app": "StoneMesh Viewer",
+                "api_version": 1,
+                "format_version": 1,
+                "render_version": 1,
+                "compare_available": false,
+                "compare": {"available": false, "required_mode": "--headless", "unavailable_code": "headless_required"}
+            }"#,
+        ))
+        .unwrap_err();
+        assert!(headless.0.contains("--headless"));
+    }
+
+    #[test]
+    fn compare_response_classifies_structured_states_without_false_success() {
+        let reference = r"D:\ref.glb";
+        let candidate = r"D:\cand.glb";
+        let complete = complete_compare_body(reference, candidate);
+        let result = compare_response_result(200, &complete, reference, candidate).unwrap();
+        assert_eq!(result.get("isError").and_then(Json::as_bool), Some(false));
+        let incomplete = json_of(&format!(
+            r#"{{
+                "schema_version": 1, "format_version": 1, "render_version": 1,
+                "app": "StoneMesh Viewer", "api_version": 1,
+                "status": "incomplete", "ok": false, "qa_status": "QA_INCOMPLETE",
+                "timed_out": false,
+                "error": {{"code": "render_failed", "message": "D3D11 device creation failed", "reason": "render_failed", "qa_status": "QA_INCOMPLETE"}},
+                "reference": {{"path": {}}}, "candidate": {{"path": {}}},
+                "return_images": false, "images": [], "written_files": [],
+                "views": [{{"index": 0, "status": "incomplete", "ok": false}}]
+            }}"#,
+            Json::Str(reference.to_owned()).stringify(),
+            Json::Str(candidate.to_owned()).stringify()
+        ));
+        let result = compare_response_result(422, &incomplete, reference, candidate).unwrap();
+        assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
+        let cancelled = json_of(&format!(
+            r#"{{
+                "schema_version": 1, "format_version": 1, "render_version": 1,
+                "app": "StoneMesh Viewer", "api_version": 1,
+                "status": "cancelled", "ok": false, "qa_status": "QA_INCOMPLETE",
+                "timed_out": true,
+                "error": {{"code": "timeout", "message": "time budget exceeded", "reason": "time_budget_exceeded", "qa_status": "QA_INCOMPLETE"}},
+                "reference": {{"path": {}}}, "candidate": {{"path": {}}},
+                "return_images": false, "images": [], "written_files": [],
+                "views": [{{"index": 0, "status": "cancelled", "ok": false}}]
+            }}"#,
+            Json::Str(reference.to_owned()).stringify(),
+            Json::Str(candidate.to_owned()).stringify()
+        ));
+        let result = compare_response_result(504, &cancelled, reference, candidate).unwrap();
+        assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
+        if let Json::Arr(content) = result.get("content").unwrap() {
+            let Json::Str(text) = &content[0].get("text").unwrap() else {
+                panic!("expected text result");
+            };
+            let parsed = json::parse(text).unwrap();
+            assert_eq!(
+                parsed.get("status").and_then(Json::as_str),
+                Some("cancelled")
+            );
+            assert_eq!(parsed.get("timed_out").and_then(Json::as_bool), Some(true));
+        } else {
+            panic!("expected content array");
+        }
+        let busy =
+            json_of(r#"{"error":{"code":"busy","message":"viewer API is busy; retry shortly"}}"#);
+        assert!(compare_response_result(503, &busy, reference, candidate)
+            .unwrap_err()
+            .0
+            .contains("busy"));
+        let missing_status = json_of(r#"{"app":"StoneMesh Viewer"}"#);
+        assert!(compare_response_result(200, &missing_status, reference, candidate).is_err());
+        let inconsistent = json_of(&format!(
+            r#"{{
+                "schema_version": 1, "format_version": 1, "render_version": 1,
+                "app": "StoneMesh Viewer", "api_version": 1,
+                "status": "incomplete", "ok": true, "qa_status": "QA_INCOMPLETE",
+                "reference": {{"path": {}}}, "candidate": {{"path": {}}}, "views": []
+            }}"#,
+            Json::Str(reference.to_owned()).stringify(),
+            Json::Str(candidate.to_owned()).stringify()
+        ));
+        assert!(
+            compare_response_result(200, &inconsistent, reference, candidate)
+                .unwrap_err()
+                .0
+                .contains("false success")
+        );
+        let with_images = json_of(&format!(
+            r#"{{
+                "schema_version": 1, "format_version": 1, "render_version": 1,
+                "app": "StoneMesh Viewer", "api_version": 1,
+                "status": "complete", "ok": true, "qa_status": null,
+                "reference": {{"path": {}}}, "candidate": {{"path": {}}},
+                "images": ["png"], "written_files": [], "views": [{{"status": "complete", "ok": true}}]
+            }}"#,
+            Json::Str(reference.to_owned()).stringify(),
+            Json::Str(candidate.to_owned()).stringify()
+        ));
+        assert!(
+            compare_response_result(200, &with_images, reference, candidate)
+                .unwrap_err()
+                .0
+                .contains("images")
+        );
     }
 }

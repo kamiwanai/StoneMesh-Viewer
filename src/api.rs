@@ -1,19 +1,25 @@
 // Local HTTP API for agents. Bound to 127.0.0.1 only, started with --api.
+mod compare_http;
+mod stdio;
+mod stdio_protocol;
+mod transport;
 use crate::{
-    graphics::Camera,
+    compare::{CompareError, CompareStatus},
+    graphics::{Camera, Renderer},
     json::{self, Json},
 };
 use std::{
+    cell::RefCell,
     ffi::OsString,
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
@@ -43,6 +49,7 @@ fn resolution_side(name: &str) -> Option<u32> {
 pub struct Options {
     pub port: Option<u16>,
     pub headless: bool,
+    pub stdio: bool,
     pub path: Option<PathBuf>,
 }
 
@@ -65,24 +72,28 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, S
     let mut options = Options {
         port: None,
         headless: false,
+        stdio: false,
         path: None,
     };
+    let mut api_requested = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.to_str();
         match text {
             Some("--api") => {
+                api_requested = true;
                 if options.port.is_none() {
                     options.port = Some(default_port()?);
                 }
             }
             Some("--headless") => {
                 options.headless = true;
-                if options.port.is_none() {
-                    options.port = Some(default_port()?);
-                }
+            }
+            Some("--stdio") => {
+                options.stdio = true;
             }
             Some("--api-port") => {
+                api_requested = true;
                 let value = args
                     .next()
                     .ok_or_else(|| "--api-port requires a port number".to_owned())?;
@@ -92,6 +103,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, S
                 options.port = Some(parse_port(value)?);
             }
             Some(value) if value.starts_with("--api-port=") => {
+                api_requested = true;
                 options.port = Some(parse_port(&value["--api-port=".len()..])?);
             }
             Some("--") => {
@@ -114,7 +126,10 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Options, S
             }
         }
     }
-    if options.headless && options.port.is_none() {
+    if options.stdio && api_requested {
+        return Err("--stdio cannot be combined with --api or --api-port".into());
+    }
+    if options.headless && !options.stdio && options.port.is_none() {
         options.port = Some(default_port()?);
     }
     Ok(options)
@@ -526,6 +541,7 @@ impl ShotOptions {
 pub struct ApiCall {
     pub request: Request,
     pub reply: mpsc::SyncSender<Response>,
+    pub cancel: Arc<AtomicBool>,
 }
 
 pub struct ApiServer {
@@ -544,23 +560,55 @@ impl ApiServer {
         listener
             .local_addr()
             .map_err(|error| format!("Could not read API listener address: {error}"))?;
-        let (tx, rx) = mpsc::channel::<ApiCall>();
+        let (tx, rx) = mpsc::sync_channel::<ApiCall>(transport::PENDING_CALLS);
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let hwnd_bits = hwnd.0 as usize;
+        let mut worker_txs = Vec::with_capacity(transport::HTTP_WORKERS);
+        for index in 0..transport::HTTP_WORKERS {
+            let (stream_tx, stream_rx) =
+                mpsc::sync_channel::<TcpStream>(transport::STREAM_QUEUE_PER_WORKER);
+            let worker_tx = tx.clone();
+            let _worker = thread::Builder::new()
+                .name(format!("stonemesh-api-http-{index}"))
+                .spawn(move || {
+                    while let Ok(stream) = stream_rx.recv() {
+                        serve_connection(stream, &worker_tx, hwnd_bits);
+                    }
+                })
+                .map_err(|error| format!("Could not start API worker: {error}"))?;
+            worker_txs.push(stream_tx);
+        }
         let thread = thread::Builder::new()
             .name("stonemesh-api".into())
             .spawn(move || {
+                let mut cursor = 0usize;
                 while !thread_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let tx = tx.clone();
-                            let spawned = thread::Builder::new()
-                                .name("stonemesh-api-http".into())
-                                .spawn(move || serve_connection(stream, tx, hwnd_bits));
-                            if let Err(error) = spawned {
-                                if std::env::var_os("STONEMESH_API_TRACE").is_some() {
-                                    eprintln!("api: spawn failed: {error}");
+                            let worker_count = worker_txs.len();
+                            let mut pending = Some(stream);
+                            let mut admitted = false;
+                            for offset in 0..worker_count {
+                                let index = (cursor + offset) % worker_count;
+                                let Some(stream) = pending.take() else {
+                                    break;
+                                };
+                                match worker_txs[index].try_send(stream) {
+                                    Ok(()) => {
+                                        cursor = (index + 1) % worker_count;
+                                        admitted = true;
+                                        break;
+                                    }
+                                    Err(mpsc::TrySendError::Full(returned))
+                                    | Err(mpsc::TrySendError::Disconnected(returned)) => {
+                                        pending = Some(returned);
+                                    }
+                                }
+                            }
+                            if !admitted {
+                                if let Some(mut stream) = pending {
+                                    reject_busy(&mut stream);
                                 }
                             }
                         }
@@ -586,6 +634,8 @@ impl ApiServer {
 
 impl Drop for ApiServer {
     fn drop(&mut self) {
+        // shortcut: an active compare runs on the owner thread and is bounded by
+        // its request deadline/watchdog; Drop only stops the accept loop.
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -593,7 +643,121 @@ impl Drop for ApiServer {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, tx: mpsc::Sender<ApiCall>, hwnd_bits: usize) {
+// Optional API transports selected at startup. HTTP stays the default; stdio
+// owns the child's stdin/stdout and opens no listener.
+pub(crate) enum ApiEndpoint {
+    Http(ApiServer),
+    Stdio(stdio::StdioServer),
+}
+
+impl ApiEndpoint {
+    pub(crate) fn start_http(hwnd: HWND, port: u16) -> Result<Self, String> {
+        Ok(Self::Http(ApiServer::start(hwnd, port)?))
+    }
+
+    pub(crate) fn start_stdio(hwnd: HWND) -> Result<Self, String> {
+        Ok(Self::Stdio(stdio::StdioServer::start(hwnd)?))
+    }
+
+    pub(crate) fn try_recv(&self) -> Result<ApiCall, mpsc::TryRecvError> {
+        match self {
+            Self::Http(server) => server.try_recv(),
+            Self::Stdio(server) => server.try_recv(),
+        }
+    }
+
+    pub(crate) fn stop_requested(&self) -> bool {
+        match self {
+            Self::Http(_) => false,
+            Self::Stdio(server) => server.stop_requested(),
+        }
+    }
+}
+
+fn busy_response() -> Response {
+    let mut response = Response::error(
+        transport::BUSY_STATUS,
+        transport::BUSY_CODE,
+        transport::BUSY_MESSAGE,
+    );
+    response.headers.push((
+        "Retry-After".into(),
+        transport::BUSY_RETRY_AFTER_SECONDS.to_string(),
+    ));
+    response
+}
+
+fn reject_busy(stream: &mut TcpStream) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+    let _ = write_response(stream, &busy_response());
+}
+
+fn client_closed(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let result = stream.peek(&mut byte);
+    let _ = stream.set_nonblocking(false);
+    match result {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::NotConnected
+        ),
+    }
+}
+
+fn wait_for_reply(
+    stream: &TcpStream,
+    reply_rx: &mpsc::Receiver<Response>,
+    cancel: &AtomicBool,
+    watch_disconnect: bool,
+) -> Option<Response> {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    if !watch_disconnect {
+        return Some(
+            reply_rx
+                .recv_timeout(Duration::from_secs(120))
+                .unwrap_or_else(|_| {
+                    cancel.store(true, Ordering::Relaxed);
+                    Response::error(504, "viewer_timeout", "viewer did not answer the request")
+                }),
+        );
+    }
+    loop {
+        match reply_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(response) => return Some(response),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancel.store(true, Ordering::Relaxed);
+                return None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if client_closed(stream) {
+                    cancel.store(true, Ordering::Relaxed);
+                    return None;
+                }
+                if Instant::now() >= deadline {
+                    cancel.store(true, Ordering::Relaxed);
+                    return Some(Response::error(
+                        504,
+                        "viewer_timeout",
+                        "viewer did not answer the request",
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn serve_connection(mut stream: TcpStream, tx: &mpsc::SyncSender<ApiCall>, hwnd_bits: usize) {
     let trace = std::env::var_os("STONEMESH_API_TRACE").is_some();
     if trace {
         eprintln!("api: accepted");
@@ -610,25 +774,35 @@ fn serve_connection(mut stream: TcpStream, tx: mpsc::Sender<ApiCall>, hwnd_bits:
             if trace {
                 eprintln!("api: request {} {}", request.method, request.path);
             }
+            let watch_disconnect =
+                request.method == "POST" && request.path.trim_end_matches('/') == "/v1/compare";
             let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-            if tx
-                .send(ApiCall {
-                    request,
-                    reply: reply_tx,
-                })
-                .is_err()
-            {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let call = ApiCall {
+                request,
+                reply: reply_tx,
+                cancel: cancel.clone(),
+            };
+            if transport::try_admit(tx, call).is_err() {
+                if trace {
+                    eprintln!("api: busy");
+                }
+                let _ = write_response(&mut stream, &busy_response());
                 return;
             }
             let posted = unsafe { PostMessageW(HWND(hwnd_bits as _), WAKE, WPARAM(0), LPARAM(0)) };
             if trace {
                 eprintln!("api: posted {posted:?}");
             }
-            reply_rx
-                .recv_timeout(Duration::from_secs(120))
-                .unwrap_or_else(|_| {
-                    Response::error(504, "viewer_timeout", "viewer did not answer the request")
-                })
+            match wait_for_reply(&stream, &reply_rx, &cancel, watch_disconnect) {
+                Some(response) => response,
+                None => {
+                    if trace {
+                        eprintln!("api: client closed");
+                    }
+                    return;
+                }
+            }
         }
         Err(response) => {
             if trace {
@@ -854,6 +1028,706 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Resul
     stream.flush()
 }
 
+struct DeadlineGuard {
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl DeadlineGuard {
+    fn arm(token: Arc<AtomicBool>, deadline: Instant) -> Result<Self, String> {
+        if Instant::now() >= deadline {
+            token.store(true, Ordering::Relaxed);
+            return Ok(Self {
+                stop: None,
+                thread: None,
+            });
+        }
+        let (stop, receive) = mpsc::channel::<()>();
+        let thread = thread::Builder::new()
+            .name("stonemesh-compare-deadline".into())
+            .spawn(move || {
+                let wait = deadline.saturating_duration_since(Instant::now());
+                if wait.is_zero() {
+                    token.store(true, Ordering::Relaxed);
+                    return;
+                }
+                match receive.recv_timeout(wait) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => token.store(true, Ordering::Relaxed),
+                }
+            })
+            .map_err(|error| format!("could not start compare deadline timer: {error}"))?;
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+struct CompareFailure {
+    status: CompareStatus,
+    timed_out: bool,
+    body: compare_http::CompareErrorBody,
+}
+
+struct CompareRun {
+    views: Vec<compare_http::ViewResult>,
+    reference: compare_http::InputIdentity,
+    candidate: compare_http::InputIdentity,
+    failure: Option<CompareFailure>,
+}
+
+fn compare_format(path: &Path) -> Option<String> {
+    let extension = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase();
+    matches!(extension.as_str(), "obj" | "fbx" | "glb" | "gltf").then_some(extension)
+}
+
+enum CompareLoadError {
+    Changed(String),
+    Parse(String),
+}
+
+fn deadline_passed(token: &AtomicBool, deadline: Instant) -> bool {
+    token.load(Ordering::Relaxed) || Instant::now() >= deadline
+}
+
+fn load_compare_model_checked(
+    path: &Path,
+    key: &str,
+    expected: &compare_http::InputIdentity,
+    token: &AtomicBool,
+    deadline: Instant,
+) -> Result<crate::model::Model, CompareLoadError> {
+    if deadline_passed(token, deadline) {
+        return Err(CompareLoadError::Parse(
+            crate::i18n::tr("Cancelled", "Отменено").into(),
+        ));
+    }
+    let data = crate::model::read(path, compare_http::MAX_MODEL_BYTES as usize)
+        .map_err(CompareLoadError::Parse)?;
+    let size_bytes = data.len() as u64;
+    let (hashed_size, hash) = compare_http::hash_reader_chunked(
+        &mut std::io::Cursor::new(&data),
+        compare_http::MAX_MODEL_BYTES,
+        || deadline_passed(token, deadline),
+    )
+    .map_err(|error| match error {
+        compare_http::HashReadError::Cancelled => {
+            CompareLoadError::Parse(crate::i18n::tr("Cancelled", "Отменено").into())
+        }
+        compare_http::HashReadError::Io(message) => CompareLoadError::Parse(message),
+        compare_http::HashReadError::TooLarge { limit } => {
+            CompareLoadError::Parse(format!("File is too large ({limit} bytes limit)"))
+        }
+    })?;
+    let content_hash = compare_http::content_hash_string(hash);
+    if hashed_size != size_bytes
+        || !compare_http::identity_matches(expected, hashed_size, &content_hash)
+    {
+        return Err(CompareLoadError::Changed(format!(
+            "{key} file changed during compare (expected {} bytes {}; got {} bytes {})",
+            expected.size_bytes,
+            expected.content_hash.as_deref().unwrap_or("unknown hash"),
+            hashed_size,
+            content_hash
+        )));
+    }
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let format = compare_format(path);
+    let mut loaded = match format.as_deref() {
+        Some("obj") => crate::obj::load(&data, dir),
+        Some("fbx") => crate::fbx::load(&data, dir),
+        Some("glb" | "gltf") => crate::gltf_loader::load(&data, dir),
+        _ => Err(crate::i18n::tr("Unknown format", "Неизвестный формат").into()),
+    }
+    .map_err(CompareLoadError::Parse)?;
+    loaded.meta.content_hash = content_hash;
+    Ok(loaded)
+}
+
+fn resolve_and_hash_compare_input(
+    raw: &str,
+    key: &str,
+    token: &AtomicBool,
+    deadline: Instant,
+    budget_ms: u64,
+) -> Result<(PathBuf, compare_http::InputIdentity), CompareFailure> {
+    if deadline_passed(token, deadline) {
+        return Err(cancelled_failure_at(None, deadline, budget_ms));
+    }
+    compare_http::validate_local_path(raw, key).map_err(request_failure)?;
+    let path = PathBuf::from(raw);
+    let metadata = std::fs::metadata(&path).map_err(|error| {
+        request_failure(compare_http::RequestError::new(
+            404,
+            "path_not_found",
+            format!("{key} file not found: {}: {error}", path.display()),
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(request_failure(compare_http::RequestError::new(
+            400,
+            "unsupported_path",
+            format!("{key} must be a model file path: {}", path.display()),
+        )));
+    }
+    let Some(format) = compare_format(&path) else {
+        return Err(request_failure(compare_http::RequestError::new(
+            400,
+            "unsupported_path",
+            format!(
+                "{key} must be an OBJ, FBX, GLB, or glTF file: {}",
+                path.display()
+            ),
+        )));
+    };
+    let declared_size = metadata.len();
+    if declared_size > compare_http::MAX_MODEL_BYTES {
+        return Err(request_failure(compare_http::RequestError::limit(format!(
+            "{key} file is too large ({declared_size} bytes; limit {} bytes)",
+            compare_http::MAX_MODEL_BYTES
+        ))));
+    }
+    if deadline_passed(token, deadline) {
+        return Err(cancelled_failure_at(None, deadline, budget_ms));
+    }
+    let mut file = std::fs::File::open(&path).map_err(|error| {
+        request_failure(compare_http::RequestError::new(
+            404,
+            "path_not_found",
+            format!(
+                "{key} file could not be opened: {}: {error}",
+                path.display()
+            ),
+        ))
+    })?;
+    let (size_bytes, hash) =
+        compare_http::hash_reader_chunked(&mut file, compare_http::MAX_MODEL_BYTES, || {
+            deadline_passed(token, deadline)
+        })
+        .map_err(|error| match error {
+            compare_http::HashReadError::Cancelled => {
+                cancelled_failure_at(None, deadline, budget_ms)
+            }
+            compare_http::HashReadError::Io(message) => {
+                request_failure(compare_http::RequestError::new(
+                    500,
+                    "io_error",
+                    format!("{key} could not be read: {message}"),
+                ))
+            }
+            compare_http::HashReadError::TooLarge { limit } => {
+                request_failure(compare_http::RequestError::limit(format!(
+                    "{key} file is too large (limit {limit} bytes)"
+                )))
+            }
+        })?;
+    if size_bytes != declared_size {
+        return Err(input_changed_failure(
+            format!(
+                "{key} file changed during preflight hash (expected {declared_size} bytes; read {size_bytes} bytes)"
+            ),
+            None,
+        ));
+    }
+    if deadline_passed(token, deadline) {
+        return Err(cancelled_failure_at(None, deadline, budget_ms));
+    }
+    let identity = compare_http::InputIdentity {
+        path: raw.to_owned(),
+        format,
+        size_bytes,
+        content_hash: Some(compare_http::content_hash_string(hash)),
+    };
+    Ok((path, identity))
+}
+
+fn request_failure(error: compare_http::RequestError) -> CompareFailure {
+    CompareFailure {
+        status: CompareStatus::Error,
+        timed_out: false,
+        body: error.body(),
+    }
+}
+
+fn model_failure(message: String, view_index: usize) -> CompareFailure {
+    CompareFailure {
+        status: CompareStatus::Error,
+        timed_out: false,
+        body: compare_http::CompareErrorBody::new("model_error", message).with_view(view_index),
+    }
+}
+
+fn cancelled_failure_at(
+    view_index: Option<usize>,
+    deadline: Instant,
+    budget_ms: u64,
+) -> CompareFailure {
+    let timed_out = Instant::now() >= deadline;
+    let mut body = if timed_out {
+        compare_http::CompareErrorBody::new(
+            "timeout",
+            format!("compare did not finish within the {budget_ms} ms time budget"),
+        )
+        .with_reason("time_budget_exceeded")
+    } else {
+        compare_http::CompareErrorBody::new("cancelled", "compare was cancelled")
+            .with_reason("cancelled")
+    }
+    .with_qa("QA_INCOMPLETE");
+    if let Some(view_index) = view_index {
+        body = body.with_view(view_index);
+    }
+    CompareFailure {
+        status: CompareStatus::Cancelled,
+        timed_out,
+        body,
+    }
+}
+
+fn cancelled_failure(view_index: usize, deadline: Instant, budget_ms: u64) -> CompareFailure {
+    cancelled_failure_at(Some(view_index), deadline, budget_ms)
+}
+
+fn input_changed_failure(message: String, view_index: Option<usize>) -> CompareFailure {
+    CompareFailure {
+        status: CompareStatus::Error,
+        timed_out: false,
+        body: compare_http::input_changed_error(message, view_index),
+    }
+}
+
+fn compare_error_failure(
+    error: CompareError,
+    view_index: usize,
+    deadline: Instant,
+    budget_ms: u64,
+) -> CompareFailure {
+    match error {
+        CompareError::Cancelled => cancelled_failure(view_index, deadline, budget_ms),
+        CompareError::InvalidInput(message) => CompareFailure {
+            status: CompareStatus::Error,
+            timed_out: false,
+            body: compare_http::CompareErrorBody::new("invalid_input", message)
+                .with_view(view_index),
+        },
+        CompareError::LimitExceeded(message) => CompareFailure {
+            status: CompareStatus::Error,
+            timed_out: false,
+            body: compare_http::CompareErrorBody::new("limit_exceeded", message)
+                .with_view(view_index),
+        },
+        CompareError::Incomplete { reason, detail } => CompareFailure {
+            status: CompareStatus::Incomplete,
+            timed_out: false,
+            body: compare_http::CompareErrorBody::new(
+                "incomplete",
+                detail.unwrap_or_else(|| format!("compare is incomplete: {}", reason.code())),
+            )
+            .with_reason(reason.code())
+            .with_view(view_index)
+            .with_qa("QA_INCOMPLETE"),
+        },
+        CompareError::RenderFailed(message) => CompareFailure {
+            status: CompareStatus::Incomplete,
+            timed_out: false,
+            body: compare_http::render_failed_error(message).with_view(view_index),
+        },
+    }
+}
+
+fn failed_view(
+    index: usize,
+    camera: compare_http::CompareView,
+    viewport: (u32, u32),
+    started: Instant,
+    failure: &CompareFailure,
+) -> compare_http::ViewResult {
+    compare_http::ViewResult {
+        index,
+        status: failure.status,
+        camera,
+        viewport,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        frame: None,
+        comparison: None,
+        error: Some(failure.body.clone()),
+    }
+}
+
+fn compare_response_with_limit(
+    request: Option<&compare_http::CompareRequest>,
+    reference: Option<&compare_http::InputIdentity>,
+    candidate: Option<&compare_http::InputIdentity>,
+    failure: Option<&CompareFailure>,
+    views: &[compare_http::ViewResult],
+    elapsed_ms: f64,
+    time_budget_ms: Option<u64>,
+) -> Response {
+    let status = failure.map_or(CompareStatus::Complete, |failure| failure.status);
+    let timed_out = failure.is_some_and(|failure| failure.timed_out);
+    let http =
+        compare_http::http_status_for(status, failure.map(|failure| &failure.body), timed_out);
+    let value = compare_http::response_json(
+        VERSION,
+        request,
+        reference,
+        candidate,
+        status,
+        failure.map(|failure| &failure.body),
+        views,
+        elapsed_ms,
+        timed_out,
+        time_budget_ms,
+    );
+    let mut response = Response::json(http, &value);
+    if response.body.len() > compare_http::MAX_RESPONSE_BYTES {
+        let error = compare_http::CompareErrorBody::new(
+            "response_too_large",
+            format!(
+                "compare response exceeded {} bytes",
+                compare_http::MAX_RESPONSE_BYTES
+            ),
+        );
+        let fallback = compare_http::response_json(
+            VERSION,
+            request,
+            reference,
+            candidate,
+            CompareStatus::Error,
+            Some(&error),
+            &[],
+            elapsed_ms,
+            false,
+            time_budget_ms,
+        );
+        response = Response::json(500, &fallback);
+        if response.body.len() > compare_http::MAX_RESPONSE_BYTES {
+            response = Response::error(
+                500,
+                "response_too_large",
+                "compare response exceeded the response size limit",
+            );
+        }
+    }
+    response
+}
+
+pub fn compare_capabilities(headless: bool) -> Json {
+    compare_http::capabilities_json(VERSION, headless)
+}
+
+pub fn compare_endpoint(
+    request: &Request,
+    renderer: &Renderer,
+    headless: bool,
+    cancel: Arc<AtomicBool>,
+) -> Response {
+    let started = Instant::now();
+    let elapsed_ms = || started.elapsed().as_secs_f64() * 1000.0;
+    if !headless {
+        let failure = CompareFailure {
+            status: CompareStatus::Error,
+            timed_out: false,
+            body: compare_http::headless_required_error(),
+        };
+        return compare_response_with_limit(
+            None,
+            None,
+            None,
+            Some(&failure),
+            &[],
+            elapsed_ms(),
+            None,
+        );
+    }
+    let body = match compare_http::parse_json_body(&request.body) {
+        Ok(body) => body,
+        Err(error) => {
+            let failure = request_failure(error);
+            return compare_response_with_limit(
+                None,
+                None,
+                None,
+                Some(&failure),
+                &[],
+                elapsed_ms(),
+                None,
+            );
+        }
+    };
+    let parsed = match compare_http::parse_compare_request(&body) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            let failure = request_failure(error);
+            return compare_response_with_limit(
+                None,
+                None,
+                None,
+                Some(&failure),
+                &[],
+                elapsed_ms(),
+                None,
+            );
+        }
+    };
+    let deadline = started + Duration::from_millis(parsed.time_budget_ms);
+    let token = cancel;
+    let guard = match DeadlineGuard::arm(token.clone(), deadline) {
+        Ok(guard) => guard,
+        Err(message) => {
+            let failure = CompareFailure {
+                status: CompareStatus::Error,
+                timed_out: false,
+                body: compare_http::CompareErrorBody::new("internal_error", message),
+            };
+            return compare_response_with_limit(
+                Some(&parsed),
+                None,
+                None,
+                Some(&failure),
+                &[],
+                elapsed_ms(),
+                Some(parsed.time_budget_ms),
+            );
+        }
+    };
+    let mut reference_input: Option<(PathBuf, compare_http::InputIdentity)> = None;
+    let mut candidate_input: Option<(PathBuf, compare_http::InputIdentity)> = None;
+    let preflight_failure =
+        crate::model::with_cancel(token.clone(), || -> Option<CompareFailure> {
+            match resolve_and_hash_compare_input(
+                &parsed.reference,
+                "reference",
+                &token,
+                deadline,
+                parsed.time_budget_ms,
+            ) {
+                Ok(value) => reference_input = Some(value),
+                Err(failure) => return Some(failure),
+            }
+            match resolve_and_hash_compare_input(
+                &parsed.candidate,
+                "candidate",
+                &token,
+                deadline,
+                parsed.time_budget_ms,
+            ) {
+                Ok(value) => candidate_input = Some(value),
+                Err(failure) => return Some(failure),
+            }
+            None
+        });
+    if let Some(failure) = preflight_failure {
+        drop(guard);
+        let reference = reference_input.as_ref().map(|(_, identity)| identity);
+        let candidate = candidate_input.as_ref().map(|(_, identity)| identity);
+        return compare_response_with_limit(
+            Some(&parsed),
+            reference,
+            candidate,
+            Some(&failure),
+            &[],
+            elapsed_ms(),
+            Some(parsed.time_budget_ms),
+        );
+    }
+    let (reference_path, reference_identity) = reference_input.unwrap();
+    let (candidate_path, candidate_identity) = candidate_input.unwrap();
+    let run = crate::model::with_cancel(token.clone(), || {
+        let mut views = Vec::new();
+        let options = parsed.compare_options();
+        let limits = parsed.compare_limits();
+        let viewport = (parsed.size, parsed.size);
+        for (index, view) in parsed.views.iter().enumerate() {
+            let view_started = Instant::now();
+            if deadline_passed(&token, deadline) {
+                let failure = cancelled_failure(index, deadline, parsed.time_budget_ms);
+                views.push(failed_view(index, *view, viewport, view_started, &failure));
+                return CompareRun {
+                    views,
+                    reference: reference_identity.clone(),
+                    candidate: candidate_identity.clone(),
+                    failure: Some(failure),
+                };
+            }
+            let source = match load_compare_model_checked(
+                &reference_path,
+                "reference",
+                &reference_identity,
+                &token,
+                deadline,
+            ) {
+                Ok(model) => model,
+                Err(error) => {
+                    let failure = if deadline_passed(&token, deadline) {
+                        cancelled_failure(index, deadline, parsed.time_budget_ms)
+                    } else {
+                        match error {
+                            CompareLoadError::Changed(message) => {
+                                input_changed_failure(message, Some(index))
+                            }
+                            CompareLoadError::Parse(message) => model_failure(
+                                format!("reference {}: {message}", reference_path.display()),
+                                index,
+                            ),
+                        }
+                    };
+                    views.push(failed_view(index, *view, viewport, view_started, &failure));
+                    return CompareRun {
+                        views,
+                        reference: reference_identity.clone(),
+                        candidate: candidate_identity.clone(),
+                        failure: Some(failure),
+                    };
+                }
+            };
+            let candidate_error = RefCell::new(None);
+            let load_path = candidate_path.clone();
+            let camera = view.to_camera();
+            let pair_result = unsafe {
+                crate::graphics::render_pair_passes(
+                    renderer,
+                    source,
+                    camera,
+                    viewport,
+                    &options,
+                    &limits,
+                    || deadline_passed(&token, deadline),
+                    || match load_compare_model_checked(
+                        &load_path,
+                        "candidate",
+                        &candidate_identity,
+                        &token,
+                        deadline,
+                    ) {
+                        Ok(model) => Ok(model),
+                        Err(error) => {
+                            let message = match &error {
+                                CompareLoadError::Changed(message)
+                                | CompareLoadError::Parse(message) => message.clone(),
+                            };
+                            *candidate_error.borrow_mut() = Some(error);
+                            Err(message)
+                        }
+                    },
+                )
+            };
+            let candidate_error = candidate_error.into_inner();
+            let pair = match pair_result {
+                Ok(pair) => pair,
+                Err(error) => {
+                    let cancelled = deadline_passed(&token, deadline)
+                        || matches!(&error, CompareError::Cancelled);
+                    let failure = if cancelled {
+                        cancelled_failure(index, deadline, parsed.time_budget_ms)
+                    } else {
+                        match candidate_error {
+                            Some(CompareLoadError::Changed(message)) => {
+                                input_changed_failure(message, Some(index))
+                            }
+                            Some(CompareLoadError::Parse(message)) => model_failure(
+                                format!("candidate {}: {message}", load_path.display()),
+                                index,
+                            ),
+                            None => {
+                                compare_error_failure(error, index, deadline, parsed.time_budget_ms)
+                            }
+                        }
+                    };
+                    views.push(failed_view(index, *view, viewport, view_started, &failure));
+                    return CompareRun {
+                        views,
+                        reference: reference_identity.clone(),
+                        candidate: candidate_identity.clone(),
+                        failure: Some(failure),
+                    };
+                }
+            };
+            let frame = compare_http::FrameSummary {
+                bounds_min: pair.frame.bounds_min,
+                bounds_max: pair.frame.bounds_max,
+                center: pair.frame.center,
+                span: pair.frame.span,
+                fit: pair.frame.fit,
+            };
+            let comparison =
+                crate::compare::compare_view(&pair.reference, &pair.candidate, &options, &limits);
+            let view_elapsed_ms = view_started.elapsed().as_secs_f64() * 1000.0;
+            match comparison {
+                Ok(comparison) => {
+                    if deadline_passed(&token, deadline) {
+                        let failure = cancelled_failure(index, deadline, parsed.time_budget_ms);
+                        views.push(failed_view(index, *view, viewport, view_started, &failure));
+                        return CompareRun {
+                            views,
+                            reference: reference_identity.clone(),
+                            candidate: candidate_identity.clone(),
+                            failure: Some(failure),
+                        };
+                    }
+                    views.push(compare_http::ViewResult {
+                        index,
+                        status: CompareStatus::Complete,
+                        camera: *view,
+                        viewport,
+                        elapsed_ms: view_elapsed_ms,
+                        frame: Some(frame),
+                        comparison: Some(comparison),
+                        error: None,
+                    });
+                }
+                Err(error) => {
+                    let failure = if deadline_passed(&token, deadline)
+                        || matches!(&error, CompareError::Cancelled)
+                    {
+                        cancelled_failure(index, deadline, parsed.time_budget_ms)
+                    } else {
+                        compare_error_failure(error, index, deadline, parsed.time_budget_ms)
+                    };
+                    views.push(failed_view(index, *view, viewport, view_started, &failure));
+                    return CompareRun {
+                        views,
+                        reference: reference_identity.clone(),
+                        candidate: candidate_identity.clone(),
+                        failure: Some(failure),
+                    };
+                }
+            }
+        }
+        CompareRun {
+            views,
+            reference: reference_identity.clone(),
+            candidate: candidate_identity.clone(),
+            failure: None,
+        }
+    });
+    drop(guard);
+    compare_response_with_limit(
+        Some(&parsed),
+        Some(&run.reference),
+        Some(&run.candidate),
+        run.failure.as_ref(),
+        &run.views,
+        elapsed_ms(),
+        Some(parsed.time_budget_ms),
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -870,6 +1744,7 @@ mod tests {
             Options {
                 port: Some(9001),
                 headless: false,
+                stdio: false,
                 path: Some(PathBuf::from(r"C:\Models")),
             }
         );
@@ -881,6 +1756,11 @@ mod tests {
         assert!(parse_args(os(&["--api-port", "70000"])).is_err());
         assert!(parse_args(os(&["--unknown"])).is_err());
         assert!(parse_args(os(&["one.glb", "two.glb"])).is_err());
+        let stdio = parse_args(os(&["--stdio", "--headless", "model.glb"])).unwrap();
+        assert!(stdio.stdio && stdio.headless);
+        assert_eq!(stdio.port, None);
+        assert!(parse_args(os(&["--stdio", "--api"])).is_err());
+        assert!(parse_args(os(&["--stdio", "--api-port", "9003"])).is_err());
     }
 
     #[test]

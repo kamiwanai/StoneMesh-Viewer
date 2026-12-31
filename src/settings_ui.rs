@@ -16,7 +16,8 @@ use windows::{
     },
 };
 
-pub const CHANGED: u32 = WM_APP + 20;
+// Keep settings notifications distinct from api::WAKE (WM_APP + 20).
+pub const CHANGED: u32 = WM_APP + 21;
 const CLASS: PCWSTR = w!("StoneMeshViewerSettings");
 const WM_MOUSELEAVE: u32 = 0x2a3;
 
@@ -435,4 +436,13 @@ pub unsafe fn open(owner: HWND) -> Result<()> {
     let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(hwnd);
     Ok(())
+}
+
+#[cfg(test)]
+mod message_tests {
+    #[test]
+    fn settings_message_does_not_collide_with_api_or_library_wake() {
+        assert_ne!(super::CHANGED, crate::api::WAKE);
+        assert_ne!(super::CHANGED, crate::library::DONE);
+    }
 }

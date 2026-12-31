@@ -1,9 +1,10 @@
 use crate::{
     i18n::{tr, tr_owned},
-    model::{self, Image, Model, ModelMeta, Part, Vertex, MAX_VERTICES},
+    model::{self, AlphaMode, Image, Model, ModelMeta, Part, Vertex, WrapMode, MAX_VERTICES},
 };
 use gltf::json;
 use gltf::json::accessor::{ComponentType, Type as AccessorType};
+use gltf::json::material::AlphaMode as GltfAlphaMode;
 use gltf::json::validation::Checked;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -12,14 +13,65 @@ const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 const MAX_NODE_VISITS: usize = 1_000_000;
 
-type World = [[f32; 4]; 4];
+pub(crate) type World = [[f32; 4]; 4];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TextureState {
+    // No baseColorTexture declared: valid untextured material.
+    Untextured,
+    // Declared, but the texture/image entry is unresolved, missing on disk or
+    // has no payload. Geometry still loads and missing files stay diagnosed in
+    // meta.missing_textures; no texture can be sampled.
+    Unresolved,
+    // Declared and resolvable to bytes or an existing local file.
+    Available,
+}
 #[derive(Clone, Copy)]
-struct MatInfo {
-    color: [f32; 3],
-    texture: Option<usize>,
-    uv_set: u32,
-    uv_transform: Option<[[f32; 3]; 2]>,
+pub(crate) struct MatInfo {
+    pub(crate) color: [f32; 3],
+    pub(crate) texture: Option<usize>,
+    pub(crate) texture_state: TextureState,
+    pub(crate) uv_set: u32,
+    pub(crate) uv_transform: Option<[[f32; 3]; 2]>,
+    pub(crate) alpha_mode: AlphaMode,
+    pub(crate) alpha_cutoff: f32,
+    pub(crate) alpha_factor: f32,
+    pub(crate) wrap_s: WrapMode,
+    pub(crate) wrap_t: WrapMode,
+}
+
+/// Resolves the existing material/image rules for the on-demand rig skin path
+/// without loading static geometry.
+pub(crate) fn resolve_rig_materials(
+    root: &json::Root,
+    buffers: &[Result<Vec<u8>, String>],
+    parent: &Path,
+) -> Result<(Vec<MatInfo>, Vec<Image>), String> {
+    let mut loader = Loader {
+        root,
+        buffers,
+        parent,
+        model: Model::default(),
+        part_map: HashMap::new(),
+        mat_cache: HashMap::new(),
+        image_cache: HashMap::new(),
+        image_bytes: 0,
+        total_vertices: 0,
+        node_visits: 0,
+    };
+    let mut materials = Vec::with_capacity(root.materials.len());
+    for index in 0..root.materials.len() {
+        model::checkpoint()?;
+        materials.push(loader.resolve_material(Some(index))?);
+    }
+    Ok((materials, loader.model.images))
+}
+fn wrap_mode(mode: Checked<json::texture::WrappingMode>) -> WrapMode {
+    match mode {
+        Checked::Valid(json::texture::WrappingMode::ClampToEdge) => WrapMode::ClampToEdge,
+        Checked::Valid(json::texture::WrappingMode::MirroredRepeat) => WrapMode::MirroredRepeat,
+        _ => WrapMode::Repeat,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +123,7 @@ struct Loader<'a> {
     buffers: &'a [Result<Vec<u8>, String>],
     parent: &'a Path,
     model: Model,
-    part_map: HashMap<Option<usize>, usize>,
+    part_map: HashMap<(Option<usize>, bool), usize>,
     mat_cache: HashMap<Option<usize>, MatInfo>,
     image_cache: HashMap<usize, Option<usize>>,
     image_bytes: usize,
@@ -193,7 +245,7 @@ fn collect_meta(root: &json::Root, parent: &Path) -> ModelMeta {
     meta
 }
 
-fn parse(data: &[u8]) -> Result<gltf::Gltf, String> {
+pub(crate) fn parse(data: &[u8]) -> Result<gltf::Gltf, String> {
     if data.starts_with(b"glTF") {
         if data.len() < 12 {
             return Err(tr("Corrupt GLB", "Повреждённый GLB").into());
@@ -207,7 +259,7 @@ fn parse(data: &[u8]) -> Result<gltf::Gltf, String> {
         .map_err(|e| tr_owned(format!("glTF error: {e}"), format!("Ошибка glTF: {e}")))
 }
 
-fn load_buffers(
+pub(crate) fn load_buffers(
     root: &json::Root,
     blob: Option<&[u8]>,
     parent: &Path,
@@ -359,8 +411,9 @@ impl<'a> Loader<'a> {
                 .meshes
                 .get(mesh_idx.value())
                 .ok_or_else(|| tr("Invalid mesh index", "Неверный индекс меша").to_string())?;
+            let skinned = node.skin.is_some();
             for prim in &mesh.primitives {
-                self.add_primitive(prim, &world)?;
+                self.add_primitive(prim, &world, skinned)?;
             }
         }
         if let Some(children) = &node.children {
@@ -376,6 +429,7 @@ impl<'a> Loader<'a> {
         &mut self,
         prim: &'a json::mesh::Primitive,
         world: &World,
+        skinned: bool,
     ) -> Result<(), String> {
         model::checkpoint()?;
         let kind = match &prim.mode {
@@ -446,15 +500,23 @@ impl<'a> Loader<'a> {
             )
             .into());
         }
+        // Missing TEXCOORD_n is fatal only for a texture that can actually be
+        // sampled. Missing external images stay geometry-only with their
+        // existing texture reference and missing_textures metadata.
+        if mat.texture_state == TextureState::Available && uv_idx.is_none() {
+            return Err(tr_owned(
+                format!("Missing TEXCOORD_{} for available texture", mat.uv_set),
+                format!("Отсутствует TEXCOORD_{} для доступной текстуры", mat.uv_set),
+            ));
+        }
         let uvs = if let Some(idx) = uv_idx {
             if accessor_count(self.root, idx)? != pos_count {
                 return Err(tr("Invalid UV count", "Неверное количество UV").into());
             }
             let mut uv = read_uv(self.root, self.buffers, idx)?;
-            if let Some([a, b]) = mat.uv_transform {
+            if let Some(transform) = mat.uv_transform {
                 for point in &mut uv {
-                    let [u, v] = *point;
-                    *point = [a[0] * u + a[1] * v + a[2], b[0] * u + b[1] * v + b[2]];
+                    *point = model::apply_uv_affine(*point, transform);
                 }
             }
             if uv.len() != pos_count {
@@ -482,16 +544,23 @@ impl<'a> Loader<'a> {
             tris,
             out_verts,
         )?;
-        let part_index = match self.part_map.get(&mat_key) {
+        let part_key = (mat_key, skinned);
+        let part_index = match self.part_map.get(&part_key) {
             Some(&i) => i,
             None => {
                 let i = self.model.parts.len();
                 self.model.parts.push(Part {
                     vertices: Vec::new(),
+                    skinned,
                     color: mat.color,
                     texture: mat.texture,
+                    alpha_mode: mat.alpha_mode,
+                    alpha_cutoff: mat.alpha_cutoff,
+                    alpha_factor: mat.alpha_factor,
+                    wrap_s: mat.wrap_s,
+                    wrap_t: mat.wrap_t,
                 });
-                self.part_map.insert(mat_key, i);
+                self.part_map.insert(part_key, i);
                 i
             }
         };
@@ -518,8 +587,14 @@ impl<'a> Loader<'a> {
             None => MatInfo {
                 color: [0.8; 3],
                 texture: None,
+                texture_state: TextureState::Untextured,
                 uv_set: 0,
                 uv_transform: None,
+                alpha_mode: AlphaMode::Opaque,
+                alpha_cutoff: crate::model::DEFAULT_ALPHA_CUTOFF,
+                alpha_factor: 1.0,
+                wrap_s: WrapMode::Repeat,
+                wrap_t: WrapMode::Repeat,
             },
             Some(index) => {
                 let root = self.root;
@@ -529,20 +604,23 @@ impl<'a> Loader<'a> {
                 let pbr = &material.pbr_metallic_roughness;
                 let factor = pbr.base_color_factor.0;
                 let tint = [clamp01(factor[0]), clamp01(factor[1]), clamp01(factor[2])];
+                let alpha_mode = match material.alpha_mode {
+                    Checked::Valid(GltfAlphaMode::Mask) => AlphaMode::Mask,
+                    Checked::Valid(GltfAlphaMode::Blend) => AlphaMode::Blend,
+                    _ => AlphaMode::Opaque,
+                };
+                let alpha_cutoff =
+                    crate::model::alpha_cutoff_or_default(material.alpha_cutoff.map(|c| c.0));
+                let alpha_factor = clamp01(factor[3]);
                 let tex = pbr.base_color_texture.as_ref();
                 let transform = tex.and_then(|t| t.extensions.as_ref()?.texture_transform.as_ref());
                 let uv_set = transform
                     .and_then(|tr| tr.tex_coord)
                     .unwrap_or_else(|| tex.map_or(0, |t| t.tex_coord));
-                // KHR_texture_transform: scale, then rotate around (0,0), then translate.
-                let uv_transform = transform.map(|tr| {
-                    let [x, y] = tr.scale.0;
-                    let [u, v] = tr.offset.0;
-                    let (sin, cos) = tr.rotation.0.sin_cos();
-                    [[cos * x, -sin * y, u], [sin * x, cos * y, v]]
-                });
-                let texture = tex.and_then(|t| {
-                    let data = root.textures.get(t.index.value())?;
+                let uv_transform =
+                    transform.map(|tr| model::uv_affine(tr.scale.0, tr.rotation.0, tr.offset.0));
+                let texture_entry = tex.and_then(|t| root.textures.get(t.index.value()));
+                let texture = texture_entry.and_then(|data| {
                     let webp = data
                         .extensions
                         .as_ref()
@@ -552,6 +630,26 @@ impl<'a> Loader<'a> {
                     webp.and_then(|i| self.resolve_image(i))
                         .or_else(|| self.resolve_image(data.source.value()))
                 });
+                let (wrap_s, wrap_t) = texture_entry
+                    .and_then(|data| data.sampler.as_ref())
+                    .and_then(|sampler| root.samplers.get(sampler.value()))
+                    .map(|sampler| (wrap_mode(sampler.wrap_s), wrap_mode(sampler.wrap_t)))
+                    .unwrap_or((WrapMode::Repeat, WrapMode::Repeat));
+                let texture_state = if tex.is_none() {
+                    TextureState::Untextured
+                } else if texture.is_some_and(|index| {
+                    matches!(
+                        self.model.images.get(index),
+                        Some(Image::Bytes(bytes)) if !bytes.is_empty()
+                    ) || matches!(
+                        self.model.images.get(index),
+                        Some(Image::File(path)) if path.is_file()
+                    )
+                }) {
+                    TextureState::Available
+                } else {
+                    TextureState::Unresolved
+                };
                 let color = if texture.is_some() || tint != [1.0; 3] {
                     tint
                 } else {
@@ -560,8 +658,14 @@ impl<'a> Loader<'a> {
                 MatInfo {
                     color,
                     texture,
+                    texture_state,
                     uv_set,
                     uv_transform,
+                    alpha_mode,
+                    alpha_cutoff,
+                    alpha_factor,
+                    wrap_s,
+                    wrap_t,
                 }
             }
         };
@@ -633,7 +737,7 @@ impl<'a> Loader<'a> {
     }
 }
 
-fn accessor_count(root: &json::Root, index: usize) -> Result<usize, String> {
+pub(crate) fn accessor_count(root: &json::Root, index: usize) -> Result<usize, String> {
     let accessor = root
         .accessors
         .get(index)
@@ -642,7 +746,7 @@ fn accessor_count(root: &json::Root, index: usize) -> Result<usize, String> {
         .map_err(|_| tr("Accessor is too large", "Слишком большой аксессор").into())
 }
 
-fn accessor_info(
+pub(crate) fn accessor_info(
     root: &json::Root,
     index: usize,
 ) -> Result<(usize, ComponentType, AccessorType, &json::Accessor), String> {
@@ -843,7 +947,7 @@ fn read_uv(
 
 // KHR_mesh_quantization stores an integer directly unless normalized is set.
 // World and material matrices provide the remaining dequantization.
-fn read_attribute<const N: usize>(
+pub(crate) fn read_attribute<const N: usize>(
     root: &json::Root,
     buffers: &[Result<Vec<u8>, String>],
     index: usize,
@@ -923,7 +1027,7 @@ fn read_attribute<const N: usize>(
     Ok(out)
 }
 
-fn read_indices(
+pub(crate) fn read_indices(
     root: &json::Root,
     buffers: &[Result<Vec<u8>, String>],
     index: usize,
@@ -1059,7 +1163,7 @@ fn emit_vertex(
     Ok(())
 }
 
-fn node_matrix(node: &json::scene::Node) -> World {
+pub(crate) fn node_matrix(node: &json::scene::Node) -> World {
     if let Some(m) = &node.matrix {
         return [
             [m[0], m[1], m[2], m[3]],
@@ -1616,5 +1720,349 @@ mod tests {
         let m = transformed_model();
         assert_eq!(m.parts[0].texture, Some(0));
         assert!(matches!(&m.images[0],Image::File(p) if p.ends_with("albedo.webp")));
+    }
+
+    #[test]
+    fn alpha_modes_cutoff_and_factor() {
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "scene":0,
+            "scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],
+            "materials":[
+                {"name":"plain"},
+                {"name":"mask","alphaMode":"MASK","alphaCutoff":0.3,
+                 "pbrMetallicRoughness":{"baseColorFactor":[0.5,0.25,1,0.4]}},
+                {"name":"blend","alphaMode":"BLEND",
+                 "pbrMetallicRoughness":{"baseColorFactor":[0.5,0.5,0.5,0.25]}},
+                {"name":"opaque","alphaMode":"OPAQUE","alphaCutoff":0.9,
+                 "pbrMetallicRoughness":{"baseColorFactor":[1,1,1,0]}}
+            ],
+            "meshes":[{"primitives":[
+                {"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0},
+                {"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":1},
+                {"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":2},
+                {"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":3}
+            ]}],
+            "buffers":[{"byteLength":66}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":36},
+                {"buffer":0,"byteOffset":36,"byteLength":24},
+                {"buffer":0,"byteOffset":60,"byteLength":6}
+            ],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},
+                {"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}
+            ]
+        }"#;
+        let m = load(&make_glb(json, &triangle_buffer()), Path::new(".")).unwrap();
+        assert_eq!(m.parts.len(), 4);
+        assert_eq!(m.parts[0].alpha_mode, AlphaMode::Opaque);
+        assert_eq!(m.parts[0].alpha_cutoff, 0.5);
+        assert_eq!(m.parts[0].alpha_factor, 1.0);
+        assert_eq!(m.parts[1].alpha_mode, AlphaMode::Mask);
+        assert_eq!(m.parts[1].alpha_cutoff, 0.3);
+        assert_eq!(m.parts[1].alpha_factor, 0.4);
+        assert_eq!(m.parts[2].alpha_mode, AlphaMode::Blend);
+        assert_eq!(m.parts[2].alpha_factor, 0.25);
+        assert_eq!(m.parts[3].alpha_mode, AlphaMode::Opaque);
+        assert_eq!(m.parts[3].alpha_cutoff, 0.9);
+        assert_eq!(m.parts[3].alpha_factor, 0.0);
+        assert_eq!(m.parts[0].wrap_s, WrapMode::Repeat);
+        assert_eq!(m.parts[0].wrap_t, WrapMode::Repeat);
+    }
+
+    #[test]
+    fn sampler_wrap_modes_are_read_per_texture() {
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "scene":0,
+            "scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+            "textures":[{"source":0,"sampler":0}],
+            "samplers":[{"wrapS":33071,"wrapT":33648}],
+            "images":[{"uri":"data:image/png;base64,AAAA"}],
+            "meshes":[{"primitives":[{
+                "attributes":{"POSITION":0,"TEXCOORD_0":1},
+                "indices":2,
+                "material":0
+            }]}],
+            "buffers":[{"byteLength":66}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":36},
+                {"buffer":0,"byteOffset":36,"byteLength":24},
+                {"buffer":0,"byteOffset":60,"byteLength":6}
+            ],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},
+                {"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}
+            ]
+        }"#;
+        let m = load(&make_glb(json, &triangle_buffer()), Path::new(".")).unwrap();
+        assert_eq!(m.parts[0].alpha_mode, AlphaMode::Opaque);
+        assert_eq!(m.parts[0].wrap_s, WrapMode::ClampToEdge);
+        assert_eq!(m.parts[0].wrap_t, WrapMode::MirroredRepeat);
+    }
+
+    #[test]
+    fn textured_missing_uv_is_rejected_but_untextured_without_uv_loads() {
+        let untextured = r#"{
+            "asset":{"version":"2.0"},
+            "scene":0,
+            "scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]}}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+            "buffers":[{"byteLength":66}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}]
+        }"#;
+        let m = load(&make_glb(untextured, &triangle_buffer()), Path::new(".")).unwrap();
+        assert_eq!(m.parts.len(), 1);
+        assert!(m.parts[0].texture.is_none());
+        assert_eq!(m.parts[0].alpha_mode, AlphaMode::Opaque);
+
+        let textured_no_uv = r#"{
+            "asset":{"version":"2.0"},
+            "scene":0,
+            "scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],
+            "textures":[{"source":0}],
+            "images":[{"uri":"data:image/png;base64,AAAA"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],
+            "buffers":[{"byteLength":66}],
+            "bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}]
+        }"#;
+        let err = load(
+            &make_glb(textured_no_uv, &triangle_buffer()),
+            Path::new("."),
+        )
+        .unwrap_err();
+        assert!(err.contains("TEXCOORD_0"), "{err}");
+
+        let missing_selected = r#"{
+            "asset":{"version":"2.0"},
+            "scene":0,
+            "scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,"texCoord":1}}}],
+            "textures":[{"source":0}],
+            "images":[{"uri":"data:image/png;base64,AAAA"}],
+            "meshes":[{"primitives":[{
+                "attributes":{"POSITION":0,"TEXCOORD_0":1},
+                "material":0
+            }]}],
+            "buffers":[{"byteLength":66}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":36},
+                {"buffer":0,"byteOffset":36,"byteLength":24}
+            ],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}
+            ]
+        }"#;
+        let err = load(
+            &make_glb(missing_selected, &triangle_buffer()),
+            Path::new("."),
+        )
+        .unwrap_err();
+        assert!(err.contains("TEXCOORD_1"), "{err}");
+    }
+
+    #[test]
+    fn missing_external_texture_keeps_geometry_without_uv_but_existing_file_requires_uv() {
+        let template = |uri: &str| {
+            format!(
+                r#"{{
+                    "asset":{{"version":"2.0"}},
+                    "scene":0,
+                    "scenes":[{{"nodes":[0]}}],
+                    "nodes":[{{"mesh":0}}],
+                    "materials":[{{"pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],
+                    "textures":[{{"source":0}}],
+                    "images":[{{"uri":"{uri}"}}],
+                    "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}],
+                    "buffers":[{{"byteLength":66}}],
+                    "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}}],
+                    "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}]
+                }}"#
+            )
+        };
+        let dir = tmp_dir("uv-availability");
+        let missing = template("missing.png");
+        let m = load(&make_glb(&missing, &triangle_buffer()), &dir).unwrap();
+        assert_eq!(m.parts.len(), 1);
+        assert_eq!(m.parts[0].texture, Some(0));
+        assert_eq!(m.meta.missing_textures, ["missing.png"]);
+        assert!(matches!(&m.images[0], Image::File(p) if p.ends_with("missing.png")));
+
+        std::fs::write(dir.join("present.png"), b"not-an-image").unwrap();
+        let present = template("present.png");
+        let err = load(&make_glb(&present, &triangle_buffer()), &dir).unwrap_err();
+        assert!(err.contains("TEXCOORD_0"), "{err}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_skinned_and_static_primitives_partition_with_material_and_transform() {
+        let mut buf = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                le_f32(&mut buf, v);
+            }
+        }
+        for uv in [[0.25f32, 0.75], [0.5, 0.25], [0.75, 0.5]] {
+            for v in uv {
+                le_f32(&mut buf, v);
+            }
+        }
+        while buf.len() < 64 {
+            buf.push(0);
+        }
+        for i in [0u16, 1, 2] {
+            le_u16(&mut buf, i);
+        }
+        while buf.len() < 72 {
+            buf.push(0);
+        }
+        for _ in 0..3 {
+            for j in [0u16, 0, 0, 0] {
+                le_u16(&mut buf, j);
+            }
+        }
+        for _ in 0..3 {
+            for w in [1.0f32, 0.0, 0.0, 0.0] {
+                le_f32(&mut buf, w);
+            }
+        }
+        assert_eq!(buf.len(), 144);
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "scene":0,
+            "scenes":[{"nodes":[0,1]}],
+            "nodes":[
+                {"name":"prop","mesh":0,"translation":[10,0,0]},
+                {"name":"rig","mesh":1,"translation":[0,5,0],"skin":0},
+                {"name":"joint","translation":[0,0,1]}
+            ],
+            "skins":[{"joints":[2]}],
+            "materials":[{
+                "alphaMode":"MASK",
+                "alphaCutoff":0.25,
+                "pbrMetallicRoughness":{"baseColorFactor":[0.5,0.25,1.0,0.75]}
+            }],
+            "meshes":[
+                {"name":"prop","primitives":[{
+                    "attributes":{"POSITION":0,"TEXCOORD_0":1},
+                    "indices":2,
+                    "material":0
+                }]},
+                {"name":"rig","primitives":[{
+                    "attributes":{"POSITION":0,"TEXCOORD_0":1,"JOINTS_0":3,"WEIGHTS_0":4},
+                    "indices":2,
+                    "material":0
+                }]}
+            ],
+            "buffers":[{"byteLength":144}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":36},
+                {"buffer":0,"byteOffset":36,"byteLength":24},
+                {"buffer":0,"byteOffset":64,"byteLength":6},
+                {"buffer":0,"byteOffset":72,"byteLength":24},
+                {"buffer":0,"byteOffset":96,"byteLength":48}
+            ],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},
+                {"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"},
+                {"bufferView":3,"componentType":5123,"count":3,"type":"VEC4"},
+                {"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"}
+            ]
+        }"#;
+        let model = load(&make_glb(json, &buf), Path::new(".")).unwrap();
+        assert_eq!(model.parts.len(), 2);
+        assert_eq!(model.faces, 2);
+        assert_eq!(model.triangles, 2);
+        let prop = model.parts.iter().find(|part| !part.skinned).unwrap();
+        let rig = model.parts.iter().find(|part| part.skinned).unwrap();
+        for part in [prop, rig] {
+            assert_eq!(part.vertices.len(), 3);
+            assert_eq!(part.color, [0.5, 0.25, 1.0]);
+            assert_eq!(part.texture, None);
+            assert_eq!(part.alpha_mode, AlphaMode::Mask);
+            assert_eq!(part.alpha_cutoff, 0.25);
+            assert_eq!(part.alpha_factor, 0.75);
+            assert_eq!(part.vertices[0].uv, [0.25, 0.75]);
+        }
+        assert_eq!(prop.vertices[0].pos, [10.0, 0.0, 0.0]);
+        assert_eq!(prop.vertices[1].pos, [11.0, 0.0, 0.0]);
+        assert_eq!(rig.vertices[0].pos, [0.0, 5.0, 0.0]);
+        assert_eq!(rig.vertices[2].pos, [0.0, 6.0, 0.0]);
+    }
+
+    #[test]
+    fn texture_transform_override_selects_uv_set() {
+        let mut buf = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for v in p {
+                le_f32(&mut buf, v);
+            }
+        }
+        let uv0 = [[0.1f32, 0.2], [0.3, 0.4], [0.5, 0.6]];
+        let uv1 = [[0.25f32, 0.75], [0.5, 0.25], [0.75, 0.5]];
+        for uv in uv0.iter().chain(uv1.iter()) {
+            for v in *uv {
+                le_f32(&mut buf, v);
+            }
+        }
+        for i in [0u16, 1, 2] {
+            le_u16(&mut buf, i);
+        }
+        let json = r#"{
+            "asset":{"version":"2.0"},
+            "scene":0,
+            "scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],
+            "meshes":[{"primitives":[{
+                "attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2},
+                "indices":3,
+                "material":0
+            }]}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0,
+                "texCoord":0,"extensions":{"KHR_texture_transform":{
+                    "texCoord":1,"scale":[2,3],"offset":[0.1,0.2],"rotation":0.5}}}}}],
+            "textures":[{"source":0}],
+            "images":[{"uri":"data:image/png;base64,AAAA"}],
+            "buffers":[{"byteLength":90}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":36},
+                {"buffer":0,"byteOffset":36,"byteLength":24},
+                {"buffer":0,"byteOffset":60,"byteLength":24},
+                {"buffer":0,"byteOffset":84,"byteLength":6}
+            ],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},
+                {"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"},
+                {"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}
+            ]
+        }"#;
+        let m = load(&make_glb(json, &buf), Path::new(".")).unwrap();
+        let expected: Vec<[f32; 2]> = uv1
+            .iter()
+            .map(|&uv| model::apply_uv_affine(uv, model::uv_affine([2., 3.], 0.5, [0.1, 0.2])))
+            .collect();
+        for (i, vertex) in m.parts[0].vertices.iter().enumerate() {
+            let uv = vertex.uv;
+            assert!((uv[0] - expected[i][0]).abs() < 1e-5, "{uv:?}");
+            assert!((uv[1] - expected[i][1]).abs() < 1e-5, "{uv:?}");
+            assert!((uv[0] - uv0[i][0]).abs() > 1e-3 || (uv[1] - uv0[i][1]).abs() > 1e-3);
+        }
     }
 }

@@ -8,12 +8,14 @@ use std::{
 
 const MAX_RESPONSE: usize = 128 << 20;
 
+#[derive(Debug)]
 pub struct Response {
     pub status: u16,
     pub content_type: String,
     pub body: Vec<u8>,
 }
 
+#[derive(Debug)]
 pub enum Failure {
     Unavailable(String),
     Api {
@@ -22,6 +24,7 @@ pub enum Failure {
         message: String,
     },
     Protocol(String),
+    Timeout(String),
 }
 
 pub enum Probe {
@@ -138,7 +141,7 @@ fn parse_api_error(response: &Response) -> Failure {
     }
 }
 
-pub fn request(
+fn exchange_request(
     port: u16,
     method: &str,
     path: &str,
@@ -159,12 +162,46 @@ pub fn request(
     }
     let data =
         exchange(port, &raw, timeout).map_err(|error| Failure::Unavailable(error.to_string()))?;
-    let response = parse_response(data)?;
+    parse_response(data)
+}
+
+pub fn request_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Response, Failure> {
+    exchange_request(port, method, path, body, timeout)
+}
+
+pub fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Response, Failure> {
+    let response = exchange_request(port, method, path, body, timeout)?;
+    check_response(response)
+}
+
+pub fn check_response(response: Response) -> Result<Response, Failure> {
     if response.status >= 400 {
         Err(parse_api_error(&response))
     } else {
         Ok(response)
     }
+}
+
+pub fn own_health(response: &Response) -> Option<Json> {
+    if response.status != 200 {
+        return None;
+    }
+    let value = json::parse(String::from_utf8_lossy(&response.body).as_ref()).ok()?;
+    let ours = value.get("ok") == Some(&Json::Bool(true))
+        && value.get("app").and_then(Json::as_str) == Some("StoneMesh Viewer");
+    ours.then_some(value)
 }
 
 pub fn health(port: u16, timeout: Duration) -> Probe {
@@ -201,18 +238,10 @@ pub fn health(port: u16, timeout: Duration) -> Probe {
         }
     }
     match parse_response(data) {
-        Ok(response) if response.status == 200 => {
-            let Ok(value) = json::parse(String::from_utf8_lossy(&response.body).as_ref()) else {
-                return Probe::Foreign;
-            };
-            let ours = value.get("ok") == Some(&Json::Bool(true))
-                && value.get("app").and_then(Json::as_str) == Some("StoneMesh Viewer");
-            if ours {
-                Probe::Ours(value)
-            } else {
-                Probe::Foreign
-            }
-        }
+        Ok(response) => match own_health(&response) {
+            Some(value) => Probe::Ours(value),
+            None => Probe::Foreign,
+        },
         _ => Probe::Foreign,
     }
 }

@@ -23,6 +23,7 @@ You have access to StoneMesh Viewer MCP tools for inspecting local 3D models. Pr
 - `scan_folder(folder?, recursive?, timeout_ms?)` — batch-scan every model in a folder through the viewer and return one JSON report with full metadata, `failures`, and `duplicate_groups` by content hash.
 - `contact_sheet(folder?, recursive?, columns?, resolution?, preset?, textures?, edges?, max_models?, output_path?, return_image?, timeout_ms?)` — render one labeled PNG grid with a tile per model plus metadata; failed models become labeled error tiles and are listed in `failures`.
 - `check_references(path)` — check external sidecar references (OBJ mtllib/MTL textures, glTF/GLB buffers/images, FBX textures) and report `ok`, `missing`, `invalid`, and per-reference status.
+- `compare_models(reference, candidate, framing?, views?, passes?, size?, tile_size?, depth_tolerance?, color_tolerance?, timeout_ms?, return_images?)` — headless metrics-only comparison of two models with one reference-anchored frame. No PNG/images and no writes (`return_images` must stay false). Returns structured `status` (`complete`/`incomplete`/`cancelled`/`error`), `qa_status`, per-view metrics, worst tiles, and errors; non-complete responses have `isError: true`.
 - `close_viewer()` — stop a viewer launched by your MCP server when finished (optional).
 
 **Core rules**
@@ -46,7 +47,7 @@ You have access to StoneMesh Viewer MCP tools for inspecting local 3D models. Pr
 7. **Screenshots are clean renders of the model viewport only** (black background, no UI text/panels). The model is framed automatically. Use `output_path` with an absolute path for files you intend to keep; relative paths resolve against the MCP server's working directory.
 8. **Browsing a folder.** `list_models(folder)` returns natural-sorted files and subfolders. `open_model(folder)` opens the first model; then `step_model(1)` iterates. For bulk scans use `scan_folder(folder)` — it collects metadata for every model and reports per-model load errors in `failures` without aborting the rest. For visual triage use `contact_sheet(folder, output_path="...png", return_image=false)` — one labeled grid PNG for the whole folder; failed models appear as labeled error tiles. Both tools leave the viewer on the last opened model. If you only need a quick pass, save `thumb` screenshots to disk with `return_image=false` and inline only the relevant ones.
 9. **Checking links after renames/moves.** Run `check_references(path)` on OBJ, glTF/GLB, or FBX files. Every external reference is returned with `kind`, `name`, `referenced_by`, `resolved`, and `status` (`ok`, `missing`, or `invalid`); summary fields are `ok`, `missing`, `invalid`, and `reference_count`.
-10. **Errors.** Tool errors come back with `isError: true` and a text explanation (missing path, unsupported format, parse error, port conflict, image limit). Fix the cause and retry; do not pretend a screenshot exists if the tool failed. If `open_model` reports a parse error, say the model could not be loaded rather than describing it. Batch tools (`scan_folder`, `contact_sheet`) report individual model failures inside the JSON result instead of failing the whole call — check `failures` and `failed_count`.
+10. **Errors.** Tool errors come back with `isError: true` and a text explanation (missing path, unsupported format, parse error, port conflict, image limit). Fix the cause and retry; do not pretend a screenshot exists if the tool failed. If `open_model` reports a parse error, say the model could not be loaded rather than describing it. Batch tools (`scan_folder`, `contact_sheet`) report individual model failures inside the JSON result instead of failing the whole call — check `failures` and `failed_count`. `compare_models` preserves structured `complete`/`incomplete`/`cancelled`/`error` responses; `incomplete` (including `render_failed`/`QA_INCOMPLETE`), `cancelled`, and timeout results are returned with `isError: true` and must never be reported as verified success.
 11. **Stay honest about what you saw.** Base visual claims on the screenshots you actually viewed at a resolution that shows the feature. If a detail is not legible at `low`, say so or take a targeted `medium`/`high` shot of that area instead of guessing.
 
 **Quick recipes**
@@ -54,7 +55,8 @@ You have access to StoneMesh Viewer MCP tools for inspecting local 3D models. Pr
 - Inspect one model and report what it is: `open_model(path)` → `take_screenshot(preset="default", resolution="low")` → describe + cite `model.*` stats.
 - Check geometry/topology: `take_screenshot(preset="front", textures=false, edges=true, resolution="low")` → optional zoomed `medium` shot of a dense area.
 - Inspect all main sides cheaply: `render_views(views=["front","right","back","left","top"], resolution="thumb", output_dir="...", return_images=false)` then `take_screenshot` only the important angle(s). Or call `render_views` without `output_dir` to get the small images inline if you truly need to look at all of them.
-- Compare two models: open the first, take a `low`/`thumb` shot with `textures=false` (and `edges=true` if topology matters) at the canonical angle; do the same for the second; compare silhouettes/stats. Use `medium` only for the specific difference region.
+- Compare two models visually: open the first, take a `low`/`thumb` shot with `textures=false` (and `edges=true` if topology matters) at the canonical angle; do the same for the second; compare silhouettes/stats. Use `medium` only for the specific difference region.
+- Compare two models numerically without images: `compare_models(reference="D:\Models\original.glb", candidate="D:\Models\reduced.glb", views=[{"yaw_deg":-144,"pitch_deg":23,"zoom":1.27}], passes=["coverage","depth","base_color"], size=512)` → read structured metrics/worst tiles; if `isError` is true or `status` is not `complete`, treat the pair as not verified (`QA_INCOMPLETE`).
 - Export turntable/contact sheet: `render_views(output_dir="...", views=["default","right","back","left","top"], resolution="low", return_images=false)`.
 - Triage a whole folder cheaply: `contact_sheet(folder="D:\Models", output_path="C:\Temp\sheet.png", return_image=false, columns=4)` → look at the PNG once, then `open_model` only the candidates.
 - Build an index/sort a folder: `scan_folder(folder="D:\Models", recursive=true)` → JSON metadata, failures, duplicate hashes; then `check_references(path)` on files you move or rename.
@@ -124,6 +126,21 @@ Result metadata: `folder`, `recursive`, `shot`, `tile`, `columns`, `count`, `ski
 | `path` | Required. OBJ, FBX, GLB, or glTF file. |
 
 Result: `file`, `format`, `ok`, `missing`, `invalid`, `reference_count`, `references[{kind,name,referenced_by,status,resolved}]`. Checks OBJ `mtllib`/MTL `map_Kd`, glTF/GLB external `buffers[].uri` and `images[].uri` (and short buffers), and FBX external texture filenames. Embedded textures/buffers are not listed as external references.
+
+### `compare_models` parameters
+
+| Parameter | Notes |
+|---|---|
+| `reference`, `candidate` | Required existing OBJ/FBX/GLB/glTF files. Absolute paths recommended. |
+| `framing` | Only `reference` (default): both models use the reference frame. |
+| `views` | 1–4 objects `{yaw_deg?, pitch_deg?, zoom?, pan_x?, pan_y?}`; effective max from viewer capabilities. Omit for the default view. |
+| `passes` | Non-empty subset of `coverage`, `depth`, `base_color`, `alpha`; other passes (for example `normals`, `ids`, `uv`) are rejected explicitly. Defaults to all supported passes. |
+| `size`, `tile_size` | Square pixels per model (default 512) and tile edge (default 32); validated against viewer capabilities and `max_tiles`. |
+| `depth_tolerance`, `color_tolerance` | Default 0; only classify pixel mismatch counts and tile reasons, not acceptance verdicts. |
+| `timeout_ms` | Compare time budget mapped to API `time_budget_ms` (default 20000); effective bounds from viewer capabilities. |
+| `return_images` | Must be `false` (default). `true` is rejected; no PNG or images are returned. |
+
+`compare_models` checks `GET /v1/capabilities` (API/format/render versions, supported passes, limits) first. It requires a headless viewer (`--headless`); an attached visible viewer is left unchanged and rejected explicitly. It never writes files (`written_files: []`) and calls only metrics endpoints (no screenshot endpoint). Non-complete responses (`incomplete`, `cancelled`, `error`) preserve the structured JSON body and are returned with `isError: true`.
 
 ### Camera presets
 

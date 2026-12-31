@@ -160,6 +160,7 @@ impl Builder {
                             vertices: Vec::new(),
                             color: [0.8; 3],
                             texture: None,
+                            ..Default::default()
                         });
                         self.part_names.push(key.clone());
                         self.part_index.insert(key, index);

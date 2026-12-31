@@ -1,40 +1,63 @@
 use crate::{
-    api::{self, ApiServer},
-    graphics::{Camera, Renderer, SIDE},
-    i18n::Lang,
+    api::{self, ApiEndpoint},
+    blender,
+    compare::{
+        self, CompareError, CompareLimits, CompareOptions, CompareStatus, PixelRect, ViewComparison,
+    },
+    graphics::{self, Camera, CommonFrame, ComparePasses, LineBatch, Renderer, Scene, SIDE},
+    i18n::{tr, tr_owned, Lang},
     json::Json,
     library::*,
-    settings,
+    model, rename_ui,
+    report::{self, Report, ReportRow, Verdict},
+    rig, rig_ui, settings,
     settings_ui::{self, CHANGED},
     shell,
 };
 use std::{
     ffi::OsString,
+    fmt::Write as _,
     mem::size_of,
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
     time::Instant,
 };
 use windows::{
     core::*,
     Win32::{
         Foundation::*,
-        Graphics::Gdi::*,
-        System::Threading::{AttachThreadInput, GetCurrentThreadId},
+        Graphics::{Direct3D11::ID3D11Device, Gdi::*},
+        System::{
+            Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
+            Threading::{AttachThreadInput, GetCurrentThreadId},
+        },
         UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
 const TILE: i32 = 152;
 const CLOSE_W: i32 = 48;
 const GEAR_W: i32 = 42;
+const BLENDER_X: i32 = 308;
+const BLENDER_W: i32 = 42;
+const HEADER_GAP: i32 = 8;
+const DIR_TEXT_BASE_X: i32 = 316;
+const DIR_TEXT_X: i32 = BLENDER_X + BLENDER_W + HEADER_GAP;
 const HEADER_H: i32 = 42;
 const COUNTER_W: i32 = 130;
 const NOTICE_TIMER: usize = 1;
 const NOTICE_TIME: u32 = 3000;
-const NOTICE_TICK: u32 = 50;
+// Below the default ~15.6 ms timer tick so an active notice paints about once per frame.
+const NOTICE_FRAME_MS: u32 = 15;
 const NOTICE_Y: i32 = 18;
 const NOTICE_H: i32 = 48;
 const NOTICE_BTN_W: i32 = 96;
+const LABEL_MARGIN: i32 = 10;
+const LABEL_HEIGHT: i32 = 24;
+const LABEL_COLOR: u32 = 0x30e030;
 
 fn notice_rect(w: i32) -> RECT {
     let width = (w - 48).clamp(240, 760);
@@ -46,6 +69,16 @@ fn notice_button_rect(w: i32) -> RECT {
 }
 fn in_rect(r: RECT, x: i32, y: i32) -> bool {
     (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+fn notice_hit(w: i32, pos: Option<(i32, i32)>) -> (bool, bool) {
+    let over_notice = pos.is_some_and(|(cx, cy)| in_rect(notice_rect(w), cx, cy));
+    let over_button = pos.is_some_and(|(cx, cy)| in_rect(notice_button_rect(w), cx, cy));
+    (over_notice, over_button)
+}
+fn notice_progress_width(width: i32, remaining_ms: u32) -> i32 {
+    let width = width.max(0);
+    let remaining = remaining_ms.min(NOTICE_TIME);
+    ((width as f32) * remaining as f32 / NOTICE_TIME as f32).round() as i32
 }
 
 fn close_rect(w: i32) -> RECT {
@@ -62,8 +95,27 @@ fn over_gear(w: i32, x: i32, y: i32) -> bool {
     let r = gear_rect(w);
     (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
 }
+fn blender_rect() -> RECT {
+    rect(BLENDER_X, 0, BLENDER_W, HEADER_H)
+}
+fn over_blender(x: i32, y: i32) -> bool {
+    in_rect(blender_rect(), x, y)
+}
 fn counter_x(w: i32) -> i32 {
     w - CLOSE_W - GEAR_W - 8 - COUNTER_W
+}
+fn blender_visible(w: i32) -> bool {
+    blender_rect().right + HEADER_GAP <= counter_x(w)
+}
+fn blender_hit(w: i32, x: i32, y: i32) -> bool {
+    blender_visible(w) && over_blender(x, y)
+}
+fn dir_text_x(w: i32) -> i32 {
+    if blender_visible(w) {
+        DIR_TEXT_X
+    } else {
+        DIR_TEXT_BASE_X
+    }
 }
 unsafe fn draw_close(dc: HDC, w: i32, hover: bool) {
     fill(dc, close_rect(w), if hover { 0x606060 } else { 0x303030 });
@@ -117,31 +169,164 @@ unsafe fn draw_gear(dc: HDC, w: i32, hover: bool) {
     let _ = DeleteObject(pen);
     let _ = DeleteObject(brush);
 }
+unsafe fn draw_blender(dc: HDC, hover: bool) {
+    let r = blender_rect();
+    let background = if hover { 0x383838 } else { 0x181818 };
+    if hover {
+        fill(dc, r, background);
+    }
+    let (cx, cy) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    let brush = CreateSolidBrush(COLORREF(0x0d7de8));
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(0x0d7de8));
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, pen);
+    let _ = Ellipse(dc, cx - 10, cy - 10, cx + 11, cy + 11);
+    let cut_pen = CreatePen(PS_SOLID, 2, COLORREF(background));
+    let old_cut = SelectObject(dc, cut_pen);
+    for step in 0..3 {
+        let angle = -std::f32::consts::FRAC_PI_2 + step as f32 * std::f32::consts::TAU / 3.;
+        let (dx, dy) = (angle.cos(), angle.sin());
+        let _ = MoveToEx(
+            dc,
+            cx + (dx * 4.5).round() as i32,
+            cy + (dy * 4.5).round() as i32,
+            None,
+        );
+        let _ = LineTo(
+            dc,
+            cx + (dx * 11.5).round() as i32,
+            cy + (dy * 11.5).round() as i32,
+        );
+    }
+    SelectObject(dc, old_cut);
+    let _ = DeleteObject(cut_pen);
+    for (radius, color) in [(6, 0xffffff_u32), (4, 0xb06c2b_u32)] {
+        let inner_brush = CreateSolidBrush(COLORREF(color));
+        let inner_pen = CreatePen(PS_SOLID, 1, COLORREF(color));
+        let old_inner_brush = SelectObject(dc, inner_brush);
+        let old_inner_pen = SelectObject(dc, inner_pen);
+        let _ = Ellipse(dc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+        SelectObject(dc, old_inner_pen);
+        SelectObject(dc, old_inner_brush);
+        let _ = DeleteObject(inner_pen);
+        let _ = DeleteObject(inner_brush);
+    }
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    let _ = DeleteObject(pen);
+    let _ = DeleteObject(brush);
+}
 const TOP: i32 = 82;
 const BOTTOM: i32 = TOP + 165;
 const WM_MOUSELEAVE: u32 = 0x2a3;
-pub unsafe fn pick(hwnd: HWND) -> Option<PathBuf> {
+const PAIR_DONE: u32 = WM_APP + 30;
+const PAIR_STEP: u32 = WM_APP + 31;
+const PAIR_COMPARE_DONE: u32 = WM_APP + 32;
+const PASTE_DONE: u32 = WM_APP + 33;
+const RIG_DONE: u32 = WM_APP + 34;
+const RIG_TIMER: usize = 2;
+const PAIR_COMPARE_LONG_SIDE: u32 = 768;
+const PAIR_INFO_H: i32 = 84;
+const REPORT_VISIBLE_ROWS: usize = 4;
+const REPORT_ROW_H: i32 = 22;
+const REPORT_PAD: i32 = 8;
+const REPORT_BUTTON_H: i32 = 30;
+const REPORT_BUTTON_GAP: i32 = 6;
+// Messages a modal dialog can dispatch and drop before it returns.
+// Handlers drain real queues/state and ignore empty re-posts, so posting each
+// once after the dialog cannot fake a completion or loop indefinitely.
+fn modal_repost_messages() -> [u32; 7] {
+    [
+        DONE,
+        PAIR_DONE,
+        PAIR_STEP,
+        PAIR_COMPARE_DONE,
+        PASTE_DONE,
+        RIG_DONE,
+        api::WAKE,
+    ]
+}
+
+unsafe fn notify(hwnd: HWND, message: u32) {
+    if !hwnd.is_invalid() {
+        let _ = PostMessageW(hwnd, message, WPARAM(0), LPARAM(0));
+    }
+}
+
+unsafe fn repost_modal(hwnd: HWND) {
+    if !hwnd.is_invalid() && IsWindow(hwnd).as_bool() {
+        for message in modal_repost_messages() {
+            notify(hwnd, message);
+        }
+    }
+}
+
+unsafe fn choose_file(
+    hwnd: HWND,
+    filter: PCWSTR,
+    save: bool,
+    def_ext: PCWSTR,
+    default_name: &str,
+) -> Option<PathBuf> {
     let mut file = [0u16; 32768];
+    for (index, unit) in default_name.encode_utf16().enumerate() {
+        if index + 1 < file.len() {
+            file[index] = unit;
+        }
+    }
+    let flags = if save {
+        OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT
+    } else {
+        OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT
+    };
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as _,
         hwndOwner: hwnd,
-        lpstrFilter: Lang::current().filter(),
+        lpstrFilter: filter,
         lpstrFile: PWSTR(file.as_mut_ptr()),
         nMaxFile: file.len() as _,
-        Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT,
+        lpstrDefExt: def_ext,
+        Flags: flags,
         ..Default::default()
     };
-    let ok = GetOpenFileNameW(&mut ofn).as_bool();
+    let ok = if save {
+        GetSaveFileNameW(&mut ofn).as_bool()
+    } else {
+        GetOpenFileNameW(&mut ofn).as_bool()
+    };
     // The modal dialog may already have dispatched our worker notifications.
-    if !hwnd.is_invalid() {
-        let _ = PostMessageW(hwnd, DONE, WPARAM(0), LPARAM(0));
-    }
+    repost_modal(hwnd);
     if !ok {
         return None;
     }
     Some(PathBuf::from(OsString::from_wide(
         &file[..file.iter().position(|v| *v == 0)?],
     )))
+}
+
+pub unsafe fn pick(hwnd: HWND) -> Option<PathBuf> {
+    choose_file(hwnd, Lang::current().filter(), false, PCWSTR::null(), "")
+}
+
+unsafe fn pick_report(hwnd: HWND) -> Option<PathBuf> {
+    choose_file(
+        hwnd,
+        Lang::current().report_filter(),
+        false,
+        PCWSTR::null(),
+        "",
+    )
+}
+
+unsafe fn pick_journal(hwnd: HWND) -> Option<PathBuf> {
+    let lang = Lang::current();
+    choose_file(
+        hwnd,
+        lang.journal_filter(),
+        true,
+        w!("jsonl"),
+        lang.journal_default_name(),
+    )
 }
 fn name(p: &Path) -> String {
     p.file_name()
@@ -156,6 +341,9 @@ fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
         right: x + w,
         bottom: y + h,
     }
+}
+fn srect(r: rig_ui::Rect) -> RECT {
+    rect(r.left, r.top, r.width, r.height)
 }
 unsafe fn fill(dc: HDC, r: RECT, c: u32) {
     let b = CreateSolidBrush(COLORREF(c));
@@ -176,14 +364,196 @@ unsafe fn text(dc: HDC, mut r: RECT, s: &str, center: bool, bright: bool) {
             | if center { DT_CENTER } else { DT_LEFT },
     );
 }
+unsafe fn text_units(dc: HDC, mut r: RECT, units: &mut [u16], center: bool, bright: bool) {
+    SetTextColor(dc, COLORREF(if bright { 0xffffff } else { 0xbcbcbc }));
+    DrawTextW(
+        dc,
+        units,
+        &mut r,
+        DT_VCENTER
+            | DT_SINGLELINE
+            | DT_NOPREFIX
+            | DT_END_ELLIPSIS
+            | if center { DT_CENTER } else { DT_LEFT },
+    );
+}
+unsafe fn text_cached(dc: HDC, r: RECT, s: &str, center: bool, bright: bool) {
+    let mut units = [0u16; 128];
+    let mut len = 0usize;
+    for unit in s.encode_utf16() {
+        if len < units.len() {
+            units[len] = unit;
+            len += 1;
+        } else {
+            if len > 0 {
+                units[len - 1] = 0x2026;
+            }
+            break;
+        }
+    }
+    text_units(dc, r, &mut units[..len], center, bright);
+}
+struct Utf16Text<const N: usize> {
+    units: [u16; N],
+    len: usize,
+}
+impl<const N: usize> Utf16Text<N> {
+    fn new() -> Self {
+        Self {
+            units: [0; N],
+            len: 0,
+        }
+    }
+}
+impl<const N: usize> std::fmt::Write for Utf16Text<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for unit in s.encode_utf16() {
+            if self.len < self.units.len() {
+                self.units[self.len] = unit;
+                self.len += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+fn model_label(path: Option<&Path>, pair: bool, panel: bool) -> Option<String> {
+    if pair || panel {
+        return None;
+    }
+    path.map(name)
+}
+fn label_rect(w: i32, h: i32) -> Option<RECT> {
+    let width = w - LABEL_MARGIN * 2;
+    let height = (h - LABEL_MARGIN * 2).min(LABEL_HEIGHT);
+    (width > 0 && height > 0).then(|| rect(LABEL_MARGIN, LABEL_MARGIN, width, height))
+}
+unsafe fn label_text(dc: HDC, mut r: RECT, s: &str) {
+    let mut utf: Vec<_> = s.encode_utf16().collect();
+    SetTextColor(dc, COLORREF(LABEL_COLOR));
+    DrawTextW(
+        dc,
+        &mut utf,
+        &mut r,
+        DT_TOP | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT,
+    );
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeStep {
+    Idle,
+    Redraw,
+    Clear,
+}
+
+struct NoticeTimer {
+    remaining_ms: u32,
+    last_ms: u64,
+    paused: bool,
+    button_hover: bool,
+}
+
+impl NoticeTimer {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            remaining_ms: NOTICE_TIME,
+            last_ms: now_ms,
+            paused: false,
+            button_hover: false,
+        }
+    }
+    fn resume(&mut self, now_ms: u64) {
+        self.last_ms = now_ms;
+        self.paused = false;
+        self.button_hover = false;
+    }
+    fn set_hover(&mut self, over_notice: bool, over_button: bool) -> bool {
+        let changed = self.paused != over_notice || self.button_hover != over_button;
+        self.paused = over_notice;
+        self.button_hover = over_button;
+        changed
+    }
+    fn hover(&mut self, now_ms: u64, over_notice: bool, over_button: bool) -> NoticeStep {
+        if self.paused == over_notice {
+            let changed = self.set_hover(over_notice, over_button);
+            return if changed {
+                NoticeStep::Redraw
+            } else {
+                NoticeStep::Idle
+            };
+        }
+        self.tick(now_ms, over_notice, over_button)
+    }
+    fn tick(&mut self, now_ms: u64, over_notice: bool, over_button: bool) -> NoticeStep {
+        let was_paused = self.paused;
+        let changed = self.set_hover(over_notice, over_button);
+        if was_paused && self.paused {
+            self.last_ms = now_ms;
+            return if changed {
+                NoticeStep::Redraw
+            } else {
+                NoticeStep::Idle
+            };
+        }
+        let elapsed = if was_paused {
+            0
+        } else {
+            now_ms.saturating_sub(self.last_ms).min(u32::MAX as u64) as u32
+        };
+        self.last_ms = now_ms;
+        if elapsed >= self.remaining_ms {
+            self.remaining_ms = 0;
+            return NoticeStep::Clear;
+        }
+        self.remaining_ms -= elapsed;
+        if elapsed > 0 || changed {
+            NoticeStep::Redraw
+        } else {
+            NoticeStep::Idle
+        }
+    }
+}
+
 struct Notice {
     message: String,
     file: String,
     undo: shell::Recycled,
-    remaining_ms: u32,
-    last: Instant,
-    paused: bool,
-    button_hover: bool,
+    timer: NoticeTimer,
+}
+struct PasteJob {
+    rx: mpsc::Receiver<shell::PasteOutcome>,
+    dir: PathBuf,
+    clipboard: shell::ClipboardSnapshot,
+}
+struct RigLoaded {
+    rig: rig::Rig,
+    skin: Option<graphics::SkinScene>,
+}
+struct RigCompletion {
+    generation: u64,
+    path: PathBuf,
+    result: std::result::Result<RigLoaded, String>,
+}
+enum RigState {
+    Off,
+    Loading {
+        generation: u64,
+        path: PathBuf,
+    },
+    Ready {
+        rig: Box<rig::Rig>,
+        skin: Option<graphics::SkinScene>,
+        pose: rig::Pose,
+        links: Vec<(usize, usize)>,
+        hierarchy: Vec<String>,
+        title: String,
+        clip_labels: Vec<String>,
+        playback: rig_ui::RigPlayback,
+        frame: rig_ui::RigFrame,
+    },
+    Failed {
+        message: String,
+    },
 }
 struct View {
     hwnd: HWND,
@@ -210,8 +580,39 @@ struct View {
     epoch: Instant,
     pending: Option<(Instant, bool)>,
     notice: Option<Notice>,
+    paste: Option<PasteJob>,
+    close_pending: bool,
     font: HFONT,
     lang: Lang,
+    pair: bool,
+    pair_cam: Camera,
+    pair_side: PairSide,
+    pair_source: Option<PathBuf>,
+    pair_candidate: Option<PathBuf>,
+    pair_state: PairState,
+    pair_compare: Option<PairCompare>,
+    pair_gen: u64,
+    pair_running: Option<Arc<AtomicBool>>,
+    pair_pending: Option<PairRequest>,
+    pair_tx: mpsc::Sender<PairCompletion>,
+    pair_rx: mpsc::Receiver<PairCompletion>,
+    pair_compare_gen: u64,
+    compare_tx: mpsc::Sender<CompareCompletion>,
+    compare_rx: mpsc::Receiver<CompareCompletion>,
+    pair_report: Option<PairReport>,
+    rig_mode: bool,
+    rig_gen: u64,
+    rig_token: Option<Arc<AtomicBool>>,
+    rig_tx: mpsc::Sender<RigCompletion>,
+    rig_rx: mpsc::Receiver<RigCompletion>,
+    rig_state: RigState,
+    rig_lines: Option<LineBatch>,
+    rig_points: Vec<[f32; 3]>,
+    rig_skin_buffers: graphics::SkinUpdateBuffers,
+    rig_last_tick: Option<Instant>,
+    rig_scrubbing: bool,
+    rig_message: Option<String>,
+    blender_tip: Option<blender::Tooltip>,
 }
 fn json_number(value: f32) -> Json {
     Json::Num((value as f64 * 1000.0).round() / 1000.0)
@@ -258,6 +659,571 @@ fn same_path(a: &Path, b: &Path) -> bool {
             .to_lowercase()
     };
     !b.as_os_str().is_empty() && normalize(a) == normalize(b)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairSide {
+    Source,
+    Candidate,
+}
+impl PairSide {
+    fn toggled(self) -> Self {
+        match self {
+            Self::Source => Self::Candidate,
+            Self::Candidate => Self::Source,
+        }
+    }
+}
+
+struct PairReady {
+    frame: CommonFrame,
+    source: Scene,
+    candidate: Scene,
+}
+
+enum PairFailure {
+    Source(String),
+    Candidate(String),
+    Frame(String),
+}
+
+enum PairState {
+    Empty,
+    Loading { generation: u64 },
+    Ready(Box<PairReady>),
+    Failed(PairFailure),
+}
+
+enum PairCompare {
+    Reference {
+        generation: u64,
+        token: Arc<AtomicBool>,
+        camera: Camera,
+        viewport: (u32, u32),
+        frame: CommonFrame,
+    },
+    Candidate {
+        generation: u64,
+        token: Arc<AtomicBool>,
+        camera: Camera,
+        viewport: (u32, u32),
+        frame: CommonFrame,
+        reference: ComparePasses,
+    },
+    Metrics {
+        generation: u64,
+        token: Arc<AtomicBool>,
+        camera: Camera,
+        viewport: (u32, u32),
+    },
+    Done {
+        result: std::result::Result<ViewComparison, CompareError>,
+        camera: Camera,
+        viewport: (u32, u32),
+    },
+}
+
+struct PairRequest {
+    generation: u64,
+    source: PathBuf,
+    candidate: PathBuf,
+}
+
+struct PairCompletion {
+    generation: u64,
+    result: std::result::Result<PairReady, PairFailure>,
+}
+
+struct CompareCompletion {
+    generation: u64,
+    result: std::result::Result<ViewComparison, CompareError>,
+}
+
+struct PairReport {
+    report: Report,
+    selected: usize,
+    journal: Option<PathBuf>,
+    message: String,
+    last_verdict: Option<Verdict>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairButton {
+    Back,
+    Source,
+    Candidate,
+    Compare,
+    Flip,
+    Jump,
+    Report,
+}
+
+struct PairLayout {
+    bar_h: i32,
+    back: RECT,
+    source: RECT,
+    candidate: RECT,
+    compare: RECT,
+    flip: RECT,
+    jump: RECT,
+    report: RECT,
+}
+
+fn pair_button_at(layout: &PairLayout, x: i32, y: i32) -> Option<PairButton> {
+    if in_rect(layout.back, x, y) {
+        Some(PairButton::Back)
+    } else if in_rect(layout.source, x, y) {
+        Some(PairButton::Source)
+    } else if in_rect(layout.candidate, x, y) {
+        Some(PairButton::Candidate)
+    } else if in_rect(layout.compare, x, y) {
+        Some(PairButton::Compare)
+    } else if in_rect(layout.flip, x, y) {
+        Some(PairButton::Flip)
+    } else if in_rect(layout.jump, x, y) {
+        Some(PairButton::Jump)
+    } else if in_rect(layout.report, x, y) {
+        Some(PairButton::Report)
+    } else {
+        None
+    }
+}
+
+fn pair_layout(w: i32) -> PairLayout {
+    if w >= 760 {
+        let back = rect(8, 8, 76, 30);
+        let compare = rect(w - 8 - 92, 8, 92, 30);
+        let usable = (compare.left - 8 - back.right - 16).max(160);
+        let source_w = (usable * 48 / 100).max(80);
+        let candidate_w = (usable - source_w).max(80);
+        let source = rect(back.right + 8, 8, source_w, 30);
+        let candidate = rect(source.right + 8, 8, candidate_w, 30);
+        let flip = rect(8, 44, 160, 30);
+        let jump = rect(w - 8 - 160, 44, 160, 30);
+        let report = rect(flip.right + 8, 44, 180, 30);
+        return PairLayout {
+            bar_h: 82,
+            back,
+            source,
+            candidate,
+            compare,
+            flip,
+            jump,
+            report,
+        };
+    }
+    let left = 8;
+    let avail = (w - left * 2).max(60);
+    let row = |y: i32, width: i32| rect(left, y, width.min(avail), 30);
+    let mut y = 8;
+    let (back, compare) = if avail >= 76 + 8 + 92 {
+        let back = row(y, 76);
+        let compare = rect(left + avail - 92, y, 92, 30);
+        y += 38;
+        (back, compare)
+    } else {
+        let back = row(y, 76);
+        y += 38;
+        let compare = row(y, 92);
+        y += 38;
+        (back, compare)
+    };
+    let source = row(y, avail);
+    y += 38;
+    let candidate = row(y, avail);
+    y += 38;
+    let (flip, jump) = if avail >= 160 + 8 + 160 {
+        let flip = row(y, 160);
+        let jump = rect(left + avail - 160, y, 160, 30);
+        y += 38;
+        (flip, jump)
+    } else {
+        let flip = row(y, 160);
+        y += 38;
+        let jump = row(y, 160);
+        y += 38;
+        (flip, jump)
+    };
+    let report = row(y, 180);
+    y += 38;
+    PairLayout {
+        bar_h: y + 6,
+        back,
+        source,
+        candidate,
+        compare,
+        flip,
+        jump,
+        report,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ReportPanelLayout {
+    panel: RECT,
+    header: RECT,
+    close: RECT,
+    rows: [RECT; REPORT_VISIBLE_ROWS],
+    row_start: usize,
+    row_count: usize,
+    prev: RECT,
+    next: RECT,
+    journal: RECT,
+    accept: RECT,
+    reject: RECT,
+}
+
+fn report_panel_layout(
+    w: i32,
+    h: i32,
+    total_rows: usize,
+    selected: usize,
+) -> Option<ReportPanelLayout> {
+    let visible = total_rows.min(REPORT_VISIBLE_ROWS);
+    let row_start = selected
+        .saturating_sub(REPORT_VISIBLE_ROWS / 2)
+        .min(total_rows.saturating_sub(visible));
+    let left = 8;
+    let right = (w - 8).max(left + 60);
+    let inner_left = left + REPORT_PAD;
+    let inner_w = right - left - REPORT_PAD * 2;
+    if inner_w < 120 {
+        return None;
+    }
+    let header_h = 24;
+    let rows_top = REPORT_PAD + header_h + 4;
+    let controls_top = rows_top + visible as i32 * REPORT_ROW_H + 4;
+    let close_w = 84.min(inner_w);
+    let specs = [(0usize, 96), (1, 96), (2, 104), (3, 92), (4, 92)];
+    let mut controls = [RECT::default(); 5];
+    let mut x = 0;
+    let mut y = 0;
+    let mut bottom = 0;
+    for (index, width) in specs {
+        let bw = width.min(inner_w);
+        if x > 0 && x + bw > inner_w {
+            x = 0;
+            y += REPORT_BUTTON_H + 4;
+        }
+        controls[index] = rect(x, y, bw, REPORT_BUTTON_H);
+        x += bw + REPORT_BUTTON_GAP;
+        bottom = y + REPORT_BUTTON_H;
+    }
+    let height = controls_top + bottom + REPORT_PAD;
+    let min_top = pair_layout(w).bar_h + 4;
+    let max_bottom = h - PAIR_INFO_H - 4;
+    let top = (max_bottom - height).max(min_top);
+    if top + height > max_bottom {
+        return None;
+    }
+    let panel = rect(left, top, right - left, height);
+    let close = rect(
+        inner_left + inner_w - close_w,
+        top + REPORT_PAD,
+        close_w,
+        header_h,
+    );
+    let header = rect(
+        inner_left,
+        top + REPORT_PAD,
+        (inner_w - close_w - 8).max(0),
+        header_h,
+    );
+    let mut rows = [RECT::default(); REPORT_VISIBLE_ROWS];
+    for (slot, row) in rows.iter_mut().enumerate() {
+        if slot < visible {
+            *row = rect(
+                inner_left,
+                top + rows_top + slot as i32 * REPORT_ROW_H,
+                inner_w,
+                REPORT_ROW_H - 2,
+            );
+        }
+    }
+    let offset = |r: RECT| {
+        rect(
+            inner_left + r.left,
+            top + controls_top + r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+        )
+    };
+    Some(ReportPanelLayout {
+        panel,
+        header,
+        close,
+        rows,
+        row_start,
+        row_count: visible,
+        prev: offset(controls[0]),
+        next: offset(controls[1]),
+        journal: offset(controls[2]),
+        accept: offset(controls[3]),
+        reject: offset(controls[4]),
+    })
+}
+
+// Maps the worst tile from the compare snapshot into the current pair viewport.
+// Pan, zoom and viewport aspect changes stay affine; a changed yaw/pitch hides
+// the overlay because the snapshot region no longer matches the screen.
+fn tile_overlay_rect(
+    tile: PixelRect,
+    compare_view: (u32, u32),
+    compare_cam: Camera,
+    now_view: (u32, u32),
+    now_cam: Camera,
+) -> Option<(f32, f32, f32, f32)> {
+    let (cw, ch) = compare_view;
+    let (nw, nh) = now_view;
+    if cw == 0 || ch == 0 || nw == 0 || nh == 0 {
+        return None;
+    }
+    if compare_cam.yaw != now_cam.yaw || compare_cam.pitch != now_cam.pitch {
+        return None;
+    }
+    if !(compare_cam.zoom.is_finite()
+        && compare_cam.zoom > 0.0
+        && now_cam.zoom.is_finite()
+        && now_cam.zoom > 0.0)
+    {
+        return None;
+    }
+    let cm = cw.min(ch) as f32;
+    let nm = nw.min(nh) as f32;
+    let kx = (now_cam.zoom / compare_cam.zoom) * (nm / nw as f32) / (cm / cw as f32);
+    let ky = (now_cam.zoom / compare_cam.zoom) * (nm / nh as f32) / (cm / ch as f32);
+    let map = |x: f32, y: f32| -> (f32, f32) {
+        let nx = x / cw as f32 * 2.0 - 1.0;
+        let ny = 1.0 - y / ch as f32 * 2.0;
+        let ndc_x = kx * (nx - compare_cam.x) + now_cam.x;
+        let ndc_y = ky * (ny - compare_cam.y) + now_cam.y;
+        (
+            (ndc_x * 0.5 + 0.5) * nw as f32,
+            (0.5 - ndc_y * 0.5) * nh as f32,
+        )
+    };
+    let x0 = tile.x as f32;
+    let y0 = tile.y as f32;
+    let x1 = (tile.x + tile.width) as f32;
+    let y1 = (tile.y + tile.height) as f32;
+    let corners = [map(x0, y0), map(x1, y0), map(x1, y1), map(x0, y1)];
+    let left = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+    let right = corners
+        .iter()
+        .map(|c| c.0)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let top = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+    let bottom = corners
+        .iter()
+        .map(|c| c.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    if ![left, right, top, bottom].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some((left, top, right, bottom))
+}
+
+// Preview viewport for pair comparison: bounded long side, aspect preserved and
+// capped by CompareLimits. Coordinates of worst tiles live in this reduced space
+// and are mapped to the window by tile_overlay_rect/jump_camera.
+fn compare_viewport(w: u32, h: u32, limits: &CompareLimits) -> std::result::Result<(u32, u32), CompareError> {
+    if w == 0 || h == 0 {
+        return Ok((w, h));
+    }
+    if limits.max_viewport_side == 0 || limits.max_viewport_pixels == 0 {
+        return Err(CompareError::InvalidInput(
+            tr(
+                "Invalid compare limits",
+                "Некорректные ограничения сравнения",
+            )
+            .into(),
+        ));
+    }
+    let long_limit = PAIR_COMPARE_LONG_SIDE.min(limits.max_viewport_side);
+    let long = w.max(h);
+    let scale = (long_limit as f64 / long as f64).min(1.0);
+    let mut cw = ((w as f64 * scale).round() as u32).max(1).min(w);
+    let mut ch = ((h as f64 * scale).round() as u32).max(1).min(h);
+    let pixel_limit = limits.max_viewport_pixels as f64;
+    let pixels = cw as f64 * ch as f64;
+    if pixels > pixel_limit {
+        let fit = (pixel_limit / pixels).sqrt();
+        cw = ((cw as f64 * fit).floor() as u32).max(1);
+        ch = ((ch as f64 * fit).floor() as u32).max(1);
+        // floor().max(1) can overshoot the pixel cap for very skewed aspects;
+        // bound the larger side to the largest value the cap can represent.
+        if cw as usize * ch as usize > limits.max_viewport_pixels {
+            if cw >= ch {
+                cw = (limits.max_viewport_pixels / ch as usize).max(1) as u32;
+            } else {
+                ch = (limits.max_viewport_pixels / cw as usize).max(1) as u32;
+            }
+        }
+    }
+    let valid = cw > 0
+        && ch > 0
+        && cw <= limits.max_viewport_side
+        && ch <= limits.max_viewport_side
+        && cw as usize * ch as usize <= limits.max_viewport_pixels;
+    if !valid {
+        return Err(CompareError::LimitExceeded(
+            tr(
+                "Viewport exceeds compare limits",
+                "Область просмотра превышает ограничения сравнения",
+            )
+            .into(),
+        ));
+    }
+    Ok((cw, ch))
+}
+
+// Centers the tile region in the current viewport and zooms enough to inspect it
+// while keeping the source-anchored orientation/fit from the compare snapshot.
+// No arbitrary pan clamp: the exact finite transform must center any tile/corner.
+fn jump_camera(
+    compare_cam: Camera,
+    compare_view: (u32, u32),
+    now_view: (u32, u32),
+    tile: PixelRect,
+) -> Camera {
+    let (cw, ch) = compare_view;
+    let (nw, nh) = now_view;
+    if cw == 0
+        || ch == 0
+        || nw == 0
+        || nh == 0
+        || !compare_cam.zoom.is_finite()
+        || compare_cam.zoom <= 0.0
+        || !compare_cam.x.is_finite()
+        || !compare_cam.y.is_finite()
+        || tile.width == 0
+        || tile.height == 0
+    {
+        return compare_cam;
+    }
+    let center_x = tile.x as f32 + tile.width as f32 * 0.5;
+    let center_y = tile.y as f32 + tile.height as f32 * 0.5;
+    let nx = center_x / cw as f32 * 2.0 - 1.0;
+    let ny = 1.0 - center_y / ch as f32 * 2.0;
+    let cm = cw.min(ch) as f32;
+    let nm = nw.min(nh) as f32;
+    let ax = (nx - compare_cam.x) * (nm / nw as f32) / (cm / cw as f32);
+    let ay = (ny - compare_cam.y) * (nm / nh as f32) / (cm / ch as f32);
+    let fit_factor = (0.45
+        * (cw as f32 / tile.width.max(1) as f32).min(ch as f32 / tile.height.max(1) as f32))
+    .clamp(1.0, 8.0);
+    let zoom = (compare_cam.zoom * fit_factor).clamp(0.03, 80.0);
+    let ratio = zoom / compare_cam.zoom;
+    let x = -ratio * ax;
+    let y = -ratio * ay;
+    if !x.is_finite() || !y.is_finite() || !zoom.is_finite() {
+        return compare_cam;
+    }
+    Camera {
+        zoom,
+        x,
+        y,
+        ..compare_cam
+    }
+}
+
+fn report_camera(row: &ReportRow, now_view: (u32, u32)) -> Camera {
+    let base = row
+        .camera
+        .map(|camera| Camera {
+            yaw: camera.yaw_deg.to_radians(),
+            pitch: camera.pitch_deg.to_radians(),
+            zoom: camera.zoom,
+            x: camera.pan_x,
+            y: camera.pan_y,
+        })
+        .unwrap_or_default();
+    match (row.defect, row.viewport) {
+        (Some(tile), Some(viewport)) => jump_camera(
+            base,
+            (viewport.width, viewport.height),
+            now_view,
+            PixelRect {
+                x: tile.x,
+                y: tile.y,
+                width: tile.width,
+                height: tile.height,
+            },
+        ),
+        _ => base,
+    }
+}
+
+fn compare_error_detail(error: &CompareError) -> String {
+    match error {
+        CompareError::Cancelled => String::new(),
+        CompareError::InvalidInput(message)
+        | CompareError::LimitExceeded(message)
+        | CompareError::RenderFailed(message) => message.clone(),
+        CompareError::Incomplete { detail, .. } => detail.clone().unwrap_or_default(),
+    }
+}
+
+fn parse_pair_model(path: &Path) -> std::result::Result<model::Model, String> {
+    let data = model::read(path, 256 << 20)?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    match extension(path).as_str() {
+        "obj" => crate::obj::load(&data, dir),
+        "fbx" => crate::fbx::load(&data, dir),
+        "glb" | "gltf" => crate::gltf_loader::load(&data, dir),
+        _ => Err(tr("Unknown format", "Неизвестный формат").into()),
+    }
+}
+
+unsafe fn load_pair(
+    device: &ID3D11Device,
+    source: PathBuf,
+    candidate: PathBuf,
+    viewport: (u32, u32),
+    token: &Arc<AtomicBool>,
+) -> std::result::Result<PairReady, PairFailure> {
+    let stale = || token.load(Ordering::Relaxed);
+    let cancelled = || PairFailure::Frame(tr("Cancelled", "Отменено").into());
+    if stale() {
+        return Err(cancelled());
+    }
+    let source_model = parse_pair_model(&source).map_err(PairFailure::Source)?;
+    if stale() {
+        return Err(cancelled());
+    }
+    let frame = CommonFrame::source_anchored(&source_model, Camera::default(), viewport)
+        .map_err(PairFailure::Frame)?;
+    let source_scene = graphics::upload_in_frame(device, source_model, &frame, &stale)
+        .map_err(PairFailure::Source)?;
+    if stale() {
+        return Err(cancelled());
+    }
+    let candidate_model = parse_pair_model(&candidate).map_err(PairFailure::Candidate)?;
+    if stale() {
+        return Err(cancelled());
+    }
+    let candidate_scene = graphics::upload_in_frame(device, candidate_model, &frame, &stale)
+        .map_err(PairFailure::Candidate)?;
+    Ok(PairReady {
+        frame,
+        source: source_scene,
+        candidate: candidate_scene,
+    })
+}
+
+unsafe fn draw_pair_button(dc: HDC, r: RECT, label: &str, hover: bool, active: bool) {
+    fill(dc, r, if active { 0x3c3c3c } else { 0x242424 });
+    if active {
+        fill(
+            dc,
+            rect(r.left, r.bottom - 2, r.right - r.left, 2),
+            0x808080,
+        );
+    }
+    if hover {
+        fill(dc, rect(r.left, r.top, r.right - r.left, 1), 0x606060);
+    }
+    text(dc, r, label, true, active || hover);
 }
 
 fn json_file(path: &Path, index: usize, count: usize) -> Json {
@@ -751,6 +1717,8 @@ impl View {
         &mut self,
         request: &api::Request,
         renderer: &mut Renderer,
+        headless: bool,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> (api::Response, bool) {
         let method = request.method.as_str();
         let path = if request.path.len() > 1 {
@@ -779,6 +1747,13 @@ impl View {
                 self.api_screenshot(request, method == "GET", renderer)
             }
             ("POST", "/v1/check_references") => self.api_check_references(request),
+            ("GET", "/v1/capabilities") => (
+                api::Response::json(200, &api::compare_capabilities(headless)),
+                false,
+            ),
+            ("POST", "/v1/compare") => {
+                (api::compare_endpoint(request, renderer, headless, cancel), false)
+            }
             _ if matches!(
                 path,
                 "/health"
@@ -791,6 +1766,8 @@ impl View {
                     | "/v1/view"
                     | "/v1/screenshot"
                     | "/v1/check_references"
+                    | "/v1/capabilities"
+                    | "/v1/compare"
             ) =>
             {
                 (
@@ -825,6 +1802,1431 @@ impl View {
             s.textures = self.textures;
         });
     }
+    fn pair_viewport(&self) -> (u32, u32) {
+        (self.w.max(1) as u32, self.h.max(1) as u32)
+    }
+    fn cancel_pair_token(&mut self) {
+        if let Some(token) = &self.pair_running {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.pair_pending = None;
+        self.pair_gen = self.pair_gen.wrapping_add(1);
+    }
+    fn cancel_pair_compare(&mut self) {
+        if let Some(
+            PairCompare::Reference { token, .. }
+            | PairCompare::Candidate { token, .. }
+            | PairCompare::Metrics { token, .. },
+        ) = &self.pair_compare
+        {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.pair_compare_gen = self.pair_compare_gen.wrapping_add(1);
+    }
+    fn clear_pair_compare(&mut self) {
+        self.cancel_pair_compare();
+        self.pair_compare = None;
+    }
+    fn release_pair(&mut self) {
+        self.cancel_pair_token();
+        self.clear_pair_compare();
+        self.pair_state = PairState::Empty;
+        self.pair_source = None;
+        self.pair_candidate = None;
+        self.pair_side = PairSide::Source;
+        self.pair_cam = Camera::default();
+        self.pair_report = None;
+        if self.drag != 0 {
+            self.drag = 0;
+            unsafe { let _ = ReleaseCapture(); }
+        }
+    }
+    unsafe fn enter_pair(&mut self) {
+        self.cancel_rig_mode();
+        self.release_pair();
+        self.pair = true;
+        self.panel = false;
+        self.close_pressed = false;
+        self.sync_blender_tooltip();
+    }
+    unsafe fn exit_pair(&mut self) {
+        self.release_pair();
+        self.pair = false;
+    }
+    unsafe fn set_pair_source(&mut self, path: PathBuf, renderer: &Renderer) {
+        self.cancel_pair_token();
+        self.clear_pair_compare();
+        self.pair_state = PairState::Empty;
+        self.pair_source = Some(path);
+        self.pair_side = PairSide::Source;
+        self.pair_cam = Camera::default();
+        if self.pair_candidate.is_some() {
+            self.start_pair_load(renderer);
+        }
+    }
+    unsafe fn set_pair_candidate(&mut self, path: PathBuf, renderer: &Renderer) {
+        self.cancel_pair_token();
+        self.clear_pair_compare();
+        self.pair_state = PairState::Empty;
+        self.pair_candidate = Some(path);
+        self.pair_side = PairSide::Source;
+        self.pair_cam = Camera::default();
+        if self.pair_source.is_some() {
+            self.start_pair_load(renderer);
+        }
+    }
+    unsafe fn start_pair_load(&mut self, renderer: &Renderer) {
+        let (Some(source), Some(candidate)) =
+            (self.pair_source.clone(), self.pair_candidate.clone())
+        else {
+            return;
+        };
+        if let Some(token) = &self.pair_running {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.pair_pending = None;
+        self.pair_gen = self.pair_gen.wrapping_add(1);
+        let generation = self.pair_gen;
+        self.clear_pair_compare();
+        self.pair_state = PairState::Loading { generation };
+        let request = PairRequest {
+            generation,
+            source,
+            candidate,
+        };
+        if self.pair_running.is_some() {
+            self.pair_pending = Some(request);
+        } else {
+            self.launch_pair_request(request, renderer);
+        }
+    }
+    unsafe fn launch_pair_request(&mut self, request: PairRequest, renderer: &Renderer) {
+        let generation = request.generation;
+        let source = request.source;
+        let candidate = request.candidate;
+        let token = Arc::new(AtomicBool::new(false));
+        let worker_token = token.clone();
+        let viewport = self.pair_viewport();
+        let device = renderer.device.clone();
+        let tx = self.pair_tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+        self.pair_running = Some(token);
+        let spawned = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model::with_cancel(worker_token.clone(), || {
+                        load_pair(&device, source, candidate, viewport, &worker_token)
+                    })
+                }))
+                .unwrap_or_else(|_| {
+                    Err(PairFailure::Frame(
+                        tr("Pair loading failed", "Ошибка загрузки пары").into(),
+                    ))
+                });
+                let _ = tx.send(PairCompletion { generation, result });
+                notify(HWND(hwnd as _), PAIR_DONE);
+                CoUninitialize();
+            });
+        if let Err(error) = spawned {
+            self.pair_running = None;
+            if matches!(&self.pair_state, PairState::Loading { generation: current } if *current == generation)
+            {
+                self.pair_state = PairState::Failed(PairFailure::Frame(error.to_string()));
+            }
+        }
+    }
+    unsafe fn pair_click(&mut self, x: i32, y: i32, renderer: &Renderer) {
+        let layout = pair_layout(self.w);
+        if let Some(button) = pair_button_at(&layout, x, y) {
+            match button {
+                PairButton::Back => self.exit_pair(),
+                PairButton::Source => {
+                    if let Some(path) = pick(self.hwnd) {
+                        self.set_pair_source(path, renderer);
+                    }
+                }
+                PairButton::Candidate => {
+                    if let Some(path) = pick(self.hwnd) {
+                        self.set_pair_candidate(path, renderer);
+                    }
+                }
+                PairButton::Compare => self.run_pair_compare(),
+                PairButton::Flip => self.pair_side = self.pair_side.toggled(),
+                PairButton::Jump => self.jump_to_worst(),
+                PairButton::Report => self.open_report_dialog(renderer),
+            }
+            return;
+        }
+        if let Some(panel) = self.pair_report_layout() {
+            if in_rect(panel.panel, x, y) {
+                if in_rect(panel.close, x, y) {
+                    self.pair_report = None;
+                } else if in_rect(panel.prev, x, y) {
+                    self.navigate_report_problem(-1, renderer);
+                } else if in_rect(panel.next, x, y) {
+                    self.navigate_report_problem(1, renderer);
+                } else if in_rect(panel.journal, x, y) {
+                    self.choose_report_journal();
+                } else if in_rect(panel.accept, x, y) {
+                    self.save_report_verdict(Verdict::Accepted);
+                } else if in_rect(panel.reject, x, y) {
+                    self.save_report_verdict(Verdict::Rejected);
+                } else {
+                    for slot in 0..panel.row_count {
+                        if in_rect(panel.rows[slot], x, y) {
+                            self.open_report_row(panel.row_start + slot, renderer);
+                            break;
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        if y >= layout.bar_h && y < self.h - PAIR_INFO_H {
+            self.drag = WM_LBUTTONDOWN;
+            self.last = (x, y);
+            SetCapture(self.hwnd);
+        }
+    }
+    fn pair_report_layout(&self) -> Option<ReportPanelLayout> {
+        self.pair_report.as_ref().and_then(|pair| {
+            report_panel_layout(self.w, self.h, pair.report.rows.len(), pair.selected)
+        })
+    }
+    unsafe fn open_report_dialog(&mut self, renderer: &Renderer) {
+        let Some(path) = pick_report(self.hwnd) else {
+            return;
+        };
+        match Report::load(&path) {
+            Ok(report) => {
+                let selected = report
+                    .rows
+                    .iter()
+                    .position(|row| row.is_problem())
+                    .unwrap_or(0);
+                let has_rows = !report.rows.is_empty();
+                let message = if has_rows {
+                    String::new()
+                } else {
+                    self.lang.report_no_entries().to_owned()
+                };
+                self.pair_report = Some(PairReport {
+                    report,
+                    selected,
+                    journal: None,
+                    message,
+                    last_verdict: None,
+                });
+                if has_rows {
+                    self.open_report_row(selected, renderer);
+                }
+            }
+            Err(error) => {
+                self.pair_report = Some(PairReport {
+                    report: Report {
+                        path,
+                        rows: Vec::new(),
+                    },
+                    selected: 0,
+                    journal: None,
+                    message: self.lang.report_load_failed(&error),
+                    last_verdict: None,
+                });
+            }
+        }
+    }
+    unsafe fn open_report_row(&mut self, index: usize, renderer: &Renderer) {
+        let Some(row) = self.pair_report.as_ref().and_then(|pair| {
+            pair.report
+                .rows
+                .get(index)
+                .map(|row| (row.clone(), pair.report.path.clone()))
+        }) else {
+            return;
+        };
+        let (row, report_path) = row;
+        let source = report::resolve_path(&report_path, &row.asset);
+        let candidate = report::resolve_path(&report_path, &row.candidate);
+        if let Some(pair) = self.pair_report.as_mut() {
+            pair.selected = index;
+            pair.last_verdict = None;
+        }
+        let source_text = source.to_string_lossy().into_owned();
+        let candidate_text = candidate.to_string_lossy().into_owned();
+        let path_error = if !source.is_file() {
+            Some(self.lang.report_missing_path(&source_text))
+        } else if !candidate.is_file() {
+            Some(self.lang.report_missing_path(&candidate_text))
+        } else if !supported_model(&source) {
+            Some(self.lang.report_unsupported_path(&source_text))
+        } else if !supported_model(&candidate) {
+            Some(self.lang.report_unsupported_path(&candidate_text))
+        } else {
+            None
+        };
+        self.cancel_pair_token();
+        self.clear_pair_compare();
+        self.pair_source = Some(source);
+        self.pair_candidate = Some(candidate);
+        self.pair_side = PairSide::Source;
+        self.pair_cam = report_camera(&row, self.pair_viewport());
+        if let Some(message) = path_error {
+            self.pair_state = PairState::Failed(PairFailure::Frame(message.clone()));
+            if let Some(pair) = self.pair_report.as_mut() {
+                pair.message = message;
+            }
+            return;
+        }
+        self.pair_state = PairState::Empty;
+        let restored = self
+            .lang
+            .report_restored(
+                row.camera.is_some(),
+                row.defect.is_some() && row.viewport.is_some(),
+            )
+            .to_owned();
+        if let Some(pair) = self.pair_report.as_mut() {
+            pair.message = restored;
+        }
+        self.start_pair_load(renderer);
+    }
+    unsafe fn navigate_report_problem(&mut self, step: isize, renderer: &Renderer) {
+        let Some(pair) = &self.pair_report else {
+            return;
+        };
+        let problems: Vec<usize> = pair
+            .report
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.is_problem())
+            .map(|(index, _)| index)
+            .collect();
+        if problems.is_empty() {
+            return;
+        }
+        let current = pair.selected;
+        let target = match problems.iter().position(|index| *index == current) {
+            Some(position) => {
+                let next = (position as isize + step).rem_euclid(problems.len() as isize) as usize;
+                problems[next]
+            }
+            None if step > 0 => problems[0],
+            None => problems[problems.len() - 1],
+        };
+        if target != current {
+            self.open_report_row(target, renderer);
+        }
+    }
+    unsafe fn choose_report_journal(&mut self) {
+        let Some(path) = pick_journal(self.hwnd) else {
+            return;
+        };
+        let checked = {
+            let Some(pair) = &self.pair_report else {
+                return;
+            };
+            (
+                report::check_journal_path(&path, &pair.report),
+                self.lang.report_journal_selected(&name(&path)),
+            )
+        };
+        match checked {
+            (Ok(()), message) => {
+                if let Some(pair) = self.pair_report.as_mut() {
+                    pair.journal = Some(path);
+                    pair.message = message;
+                }
+            }
+            (Err(error), _) => {
+                let message = self.lang.report_journal_error(&error);
+                if let Some(pair) = self.pair_report.as_mut() {
+                    pair.message = message;
+                }
+            }
+        }
+    }
+    fn save_report_verdict(&mut self, verdict: Verdict) {
+        let (missing_row, missing_journal) = match &self.pair_report {
+            Some(pair) => (
+                pair.report.rows.get(pair.selected).is_none(),
+                pair.journal.is_none(),
+            ),
+            None => return,
+        };
+        if missing_row {
+            let message = self.lang.report_no_entries().to_owned();
+            if let Some(pair) = self.pair_report.as_mut() {
+                pair.message = message;
+            }
+            return;
+        }
+        if missing_journal {
+            let message = self.lang.report_journal_missing().to_owned();
+            if let Some(pair) = self.pair_report.as_mut() {
+                pair.message = message;
+            }
+            return;
+        }
+        let result = {
+            let Some(pair) = &self.pair_report else {
+                return;
+            };
+            let Some(row) = pair.report.rows.get(pair.selected) else {
+                return;
+            };
+            let Some(journal) = pair.journal.as_deref() else {
+                return;
+            };
+            (
+                report::append_verdict(journal, &pair.report, row, verdict),
+                name(journal),
+            )
+        };
+        match result {
+            (Ok(()), journal) => {
+                let message = self.lang.report_verdict_saved(verdict, &journal);
+                if let Some(pair) = self.pair_report.as_mut() {
+                    pair.message = message;
+                    pair.last_verdict = Some(verdict);
+                }
+            }
+            (Err(error), _) => {
+                let message = self.lang.report_journal_error(&error);
+                if let Some(pair) = self.pair_report.as_mut() {
+                    pair.message = message;
+                }
+            }
+        }
+    }
+    fn run_pair_compare(&mut self) {
+        self.cancel_pair_compare();
+        self.pair_compare = None;
+        let options = CompareOptions::default();
+        let limits = CompareLimits::default();
+        let camera = self.pair_cam;
+        let viewport = match compare_viewport(self.w.max(1) as u32, self.h.max(1) as u32, &limits) {
+            Ok(viewport) => viewport,
+            Err(error) => {
+                self.pair_compare = Some(PairCompare::Done {
+                    result: Err(error),
+                    camera,
+                    viewport: (1, 1),
+                });
+                return;
+            }
+        };
+        let validation = {
+            let PairState::Ready(ready) = &self.pair_state else {
+                return;
+            };
+            compare::validate_view_request(viewport, &options, &limits).and_then(|_| {
+                ready.frame.with_view(camera, viewport).map_err(|message| {
+                    CompareError::Incomplete {
+                        reason: compare::IncompleteReason::InvalidFrame,
+                        detail: Some(message),
+                    }
+                })
+            })
+        };
+        let generation = self.pair_compare_gen;
+        let token = Arc::new(AtomicBool::new(false));
+        match validation {
+            Ok(frame) => {
+                self.pair_compare = Some(PairCompare::Reference {
+                    generation,
+                    token,
+                    camera,
+                    viewport,
+                    frame,
+                });
+                unsafe { notify(self.hwnd, PAIR_STEP) };
+            }
+            Err(error) => {
+                self.pair_compare = Some(PairCompare::Done {
+                    result: Err(error),
+                    camera,
+                    viewport,
+                });
+            }
+        }
+    }
+    fn jump_to_worst(&mut self) {
+        let (camera, viewport, rect) = match &self.pair_compare {
+            Some(PairCompare::Done {
+                result: Ok(comparison),
+                camera,
+                viewport,
+            }) => match comparison.worst_tiles.first() {
+                Some(tile) => (*camera, *viewport, tile.rect),
+                None => return,
+            },
+            _ => return,
+        };
+        self.pair_cam = jump_camera(camera, viewport, self.pair_viewport(), rect);
+    }
+    fn pair_overlay_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (camera, viewport, rect) = match &self.pair_compare {
+            Some(PairCompare::Done {
+                result: Ok(comparison),
+                camera,
+                viewport,
+            }) => {
+                let tile = comparison.worst_tiles.first()?;
+                (*camera, *viewport, tile.rect)
+            }
+            _ => return None,
+        };
+        tile_overlay_rect(rect, viewport, camera, self.pair_viewport(), self.pair_cam)
+    }
+    fn pair_has_worst(&self) -> bool {
+        match &self.pair_compare {
+            Some(PairCompare::Done {
+                result: Ok(comparison),
+                ..
+            }) => !comparison.worst_tiles.is_empty(),
+            _ => false,
+        }
+    }
+    unsafe fn paint_pair(&self, dc: HDC) {
+        let (w, h) = (self.w, self.h);
+        let lang = self.lang;
+        let (mx, my) = self.hover;
+        let layout = pair_layout(w);
+        if let Some((left, top, right, bottom)) = self.pair_overlay_rect() {
+            let area = rect(0, layout.bar_h, w, (h - layout.bar_h - PAIR_INFO_H).max(0));
+            let l = (left.round() as i32).max(area.left);
+            let t = (top.round() as i32).max(area.top);
+            let r = (right.round() as i32).min(area.right);
+            let b = (bottom.round() as i32).min(area.bottom);
+            if r - l >= 2 && b - t >= 2 {
+                let color = 0x40d0ff;
+                fill(dc, rect(l, t, r - l, 2), color);
+                fill(dc, rect(l, b - 2, r - l, 2), color);
+                fill(dc, rect(l, t, 2, b - t), color);
+                fill(dc, rect(r - 2, t, 2, b - t), color);
+            }
+        }
+        fill(dc, rect(0, 0, w, layout.bar_h), 0x141414);
+        fill(dc, rect(0, layout.bar_h - 1, w, 1), 0x303030);
+        draw_pair_button(
+            dc,
+            layout.back,
+            lang.pair_back(),
+            in_rect(layout.back, mx, my),
+            false,
+        );
+        let source_label = match &self.pair_source {
+            Some(path) => lang.pair_source_value(&name(path)),
+            None => lang.pair_source_empty().to_owned(),
+        };
+        draw_pair_button(
+            dc,
+            layout.source,
+            &source_label,
+            in_rect(layout.source, mx, my),
+            false,
+        );
+        let candidate_label = match &self.pair_candidate {
+            Some(path) => lang.pair_candidate_value(&name(path)),
+            None => lang.pair_candidate_empty().to_owned(),
+        };
+        draw_pair_button(
+            dc,
+            layout.candidate,
+            &candidate_label,
+            in_rect(layout.candidate, mx, my),
+            false,
+        );
+        let can_compare = matches!(&self.pair_state, PairState::Ready(_));
+        draw_pair_button(
+            dc,
+            layout.compare,
+            lang.pair_compare(),
+            in_rect(layout.compare, mx, my),
+            can_compare,
+        );
+        let flip_label = match self.pair_side {
+            PairSide::Source => lang.pair_flip_source(),
+            PairSide::Candidate => lang.pair_flip_candidate(),
+        };
+        draw_pair_button(
+            dc,
+            layout.flip,
+            flip_label,
+            in_rect(layout.flip, mx, my),
+            true,
+        );
+        let can_jump = self.pair_has_worst();
+        draw_pair_button(
+            dc,
+            layout.jump,
+            lang.pair_jump(),
+            in_rect(layout.jump, mx, my),
+            can_jump,
+        );
+        draw_pair_button(
+            dc,
+            layout.report,
+            lang.report_button(),
+            in_rect(layout.report, mx, my),
+            self.pair_report.is_some(),
+        );
+        if let (Some(pair), Some(panel)) = (&self.pair_report, self.pair_report_layout()) {
+            fill(dc, panel.panel, 0x181818);
+            fill(
+                dc,
+                rect(
+                    panel.panel.left,
+                    panel.panel.top,
+                    panel.panel.right - panel.panel.left,
+                    1,
+                ),
+                0x505050,
+            );
+            let title = lang.report_panel_title(
+                &name(&pair.report.path),
+                pair.report.rows.len(),
+                pair.report.problem_count(),
+            );
+            text(dc, panel.header, &title, false, true);
+            draw_pair_button(
+                dc,
+                panel.close,
+                lang.report_close(),
+                in_rect(panel.close, mx, my),
+                false,
+            );
+            for slot in 0..panel.row_count {
+                let index = panel.row_start + slot;
+                let Some(row) = pair.report.rows.get(index) else {
+                    continue;
+                };
+                let r = panel.rows[slot];
+                let selected = index == pair.selected;
+                let hover = in_rect(r, mx, my);
+                fill(
+                    dc,
+                    r,
+                    if selected {
+                        0x353535
+                    } else if hover {
+                        0x2a2a2a
+                    } else {
+                        0x202020
+                    },
+                );
+                let source = pair.report.source_path(row);
+                let candidate = pair.report.candidate_path(row);
+                let mut line_text = lang.report_row_text(
+                    &row.status,
+                    &row.reasons_text(),
+                    &source.to_string_lossy(),
+                    &candidate.to_string_lossy(),
+                );
+                if selected {
+                    if let Some(verdict) = pair.last_verdict {
+                        line_text = format!("[{}] {line_text}", lang.verdict_label(verdict));
+                    }
+                }
+                text(dc, r, &line_text, false, selected || hover);
+            }
+            let has_problems = pair.report.problem_count() > 0;
+            draw_pair_button(
+                dc,
+                panel.prev,
+                lang.report_prev_problem(),
+                in_rect(panel.prev, mx, my),
+                has_problems,
+            );
+            draw_pair_button(
+                dc,
+                panel.next,
+                lang.report_next_problem(),
+                in_rect(panel.next, mx, my),
+                has_problems,
+            );
+            draw_pair_button(
+                dc,
+                panel.journal,
+                lang.report_journal(),
+                in_rect(panel.journal, mx, my),
+                true,
+            );
+            let can_verdict =
+                pair.journal.is_some() && pair.report.rows.get(pair.selected).is_some();
+            draw_pair_button(
+                dc,
+                panel.accept,
+                lang.report_accept(),
+                in_rect(panel.accept, mx, my),
+                can_verdict,
+            );
+            draw_pair_button(
+                dc,
+                panel.reject,
+                lang.report_reject(),
+                in_rect(panel.reject, mx, my),
+                can_verdict,
+            );
+        }
+        let base_y = h - PAIR_INFO_H;
+        fill(dc, rect(0, base_y, w, PAIR_INFO_H), 0x121212);
+        fill(dc, rect(0, base_y, w, 1), 0x303030);
+        let line = |i: i32| rect(12, base_y + 6 + i * 24, (w - 24).max(0), 22);
+        let status0: String;
+        let mut status1 = String::new();
+        let mut warning: Option<&'static str> = None;
+        match &self.pair_state {
+            PairState::Empty => {
+                status0 = lang.pair_empty().to_owned();
+            }
+            PairState::Loading { .. } => {
+                status0 = lang.pair_loading(
+                    &name(self.pair_source.as_deref().unwrap_or(Path::new(""))),
+                    &name(self.pair_candidate.as_deref().unwrap_or(Path::new(""))),
+                );
+            }
+            PairState::Failed(failure) => {
+                status0 = match failure {
+                    PairFailure::Source(error) => lang.pair_source_failed(
+                        &name(self.pair_source.as_deref().unwrap_or(Path::new(""))),
+                        error,
+                    ),
+                    PairFailure::Candidate(error) => lang.pair_candidate_failed(
+                        &name(self.pair_candidate.as_deref().unwrap_or(Path::new(""))),
+                        error,
+                    ),
+                    PairFailure::Frame(error) => lang.pair_load_failed(error),
+                };
+            }
+            PairState::Ready(_) => match &self.pair_compare {
+                None => {
+                    status0 = lang.pair_no_compare().to_owned();
+                }
+                Some(PairCompare::Done {
+                    result: Ok(comparison),
+                    ..
+                }) => {
+                    status0 = lang.pair_summary(
+                        comparison.tiles_with_differences,
+                        comparison.coverage.missing_pixels,
+                        comparison.coverage.extra_pixels,
+                        comparison.depth.mismatch_pixels,
+                        comparison.base_color.changed_pixels,
+                        comparison.alpha.visible.missing_pixels
+                            + comparison.alpha.visible.extra_pixels,
+                    );
+                    status1 = match comparison.worst_tiles.first() {
+                        Some(tile) => {
+                            let reasons: Vec<&'static str> =
+                                tile.reasons.iter().map(|r| lang.tile_reason(*r)).collect();
+                            lang.pair_worst(
+                                1,
+                                comparison.worst_tiles.len(),
+                                tile.rect.x,
+                                tile.rect.y,
+                                tile.rect.width,
+                                tile.rect.height,
+                                &reasons.join(", "),
+                            )
+                        }
+                        None => lang.pair_no_worst().to_owned(),
+                    };
+                    if comparison.alpha.blend.blend_dependent {
+                        warning = Some(lang.pair_blend_warning());
+                    }
+                }
+                Some(PairCompare::Done {
+                    result: Err(error), ..
+                }) => {
+                    status0 = match error.status() {
+                        CompareStatus::Cancelled => lang.pair_compare_cancelled().to_owned(),
+                        CompareStatus::Incomplete => {
+                            lang.pair_incomplete(error.code(), &compare_error_detail(error))
+                        }
+                        CompareStatus::Complete | CompareStatus::Error => {
+                            lang.pair_error(error.code(), &compare_error_detail(error))
+                        }
+                    };
+                }
+                Some(_) => {
+                    status0 = lang.pair_compare_working().to_owned();
+                }
+            },
+        }
+        if let Some(pair) = &self.pair_report {
+            if let Some(row) = pair.report.rows.get(pair.selected) {
+                let source = pair.report.source_path(row);
+                let candidate = pair.report.candidate_path(row);
+                status1 = lang.report_row_text(
+                    &row.status,
+                    &row.reasons_text(),
+                    &source.to_string_lossy(),
+                    &candidate.to_string_lossy(),
+                );
+            }
+        }
+        text(dc, line(0), &status0, false, true);
+        if !status1.is_empty() {
+            text(dc, line(1), &status1, false, true);
+        }
+        let report_message = self
+            .pair_report
+            .as_ref()
+            .map(|pair| pair.message.as_str())
+            .filter(|message| !message.is_empty());
+        let hint = report_message.or(warning).unwrap_or(lang.pair_hint());
+        text(
+            dc,
+            line(2),
+            hint,
+            false,
+            report_message.is_none() && warning.is_none(),
+        );
+        if !matches!(&self.pair_state, PairState::Ready(_)) {
+            let center = rect(
+                20,
+                layout.bar_h + (h - layout.bar_h - PAIR_INFO_H) / 2 - 24,
+                (w - 40).max(0),
+                48,
+            );
+            text(dc, center, &status0, true, true);
+        }
+    }
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+    unsafe fn start_notice_timer(&self) -> bool {
+        SetTimer(self.hwnd, NOTICE_TIMER, NOTICE_FRAME_MS, None) != 0
+    }
+    unsafe fn sync_notice_hover(&mut self, pos: Option<(i32, i32)>, now_ms: u64) -> bool {
+        let hwnd = self.hwnd;
+        let w = self.w;
+        let (step, was_paused, paused) = {
+            let Some(notice) = &mut self.notice else {
+                return false;
+            };
+            let (over_notice, over_button) = notice_hit(w, pos);
+            let was_paused = notice.timer.paused;
+            let step = notice.timer.hover(now_ms, over_notice, over_button);
+            (step, was_paused, notice.timer.paused)
+        };
+        if step == NoticeStep::Clear {
+            self.notice = None;
+            let _ = KillTimer(hwnd, NOTICE_TIMER);
+            return true;
+        }
+        if was_paused != paused {
+            if paused {
+                let _ = KillTimer(hwnd, NOTICE_TIMER);
+                let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    ..Default::default()
+                });
+            } else if !self.start_notice_timer() {
+                self.notice = None;
+                let _ = KillTimer(hwnd, NOTICE_TIMER);
+                return true;
+            }
+        }
+        step == NoticeStep::Redraw
+    }
+    unsafe fn paint_notice(&self, dc: HDC) {
+        let Some(notice) = &self.notice else {
+            return;
+        };
+        let w = self.w;
+        let r = notice_rect(w);
+        fill(dc, r, 0x303030);
+        fill(dc, rect(r.left, r.top, r.right - r.left, 1), 0x606060);
+        let button = notice_button_rect(w);
+        let over = notice.timer.button_hover || in_rect(button, self.hover.0, self.hover.1);
+        fill(dc, button, if over { 0x555555 } else { 0x404040 });
+        text(dc, button, self.lang.cancel(), true, true);
+        text(
+            dc,
+            RECT {
+                left: r.left + 16,
+                top: r.top,
+                right: button.left - 12,
+                bottom: r.bottom - 4,
+            },
+            &notice.message,
+            false,
+            true,
+        );
+        let bar_y = r.bottom - 4;
+        let width = r.right - r.left;
+        fill(dc, rect(r.left, bar_y, width, 4), 0x181818);
+        let progress = notice_progress_width(width, notice.timer.remaining_ms);
+        if progress > 0 {
+            fill(dc, rect(r.left, bar_y, progress, 4), 0xffffff);
+        }
+    }
+    unsafe fn stop_rig_timer(&self) {
+        let _ = KillTimer(self.hwnd, RIG_TIMER);
+    }
+    unsafe fn start_rig_timer(&self) -> bool {
+        SetTimer(self.hwnd, RIG_TIMER, rig_ui::RIG_FRAME_MS, None) != 0
+    }
+    unsafe fn reset_rig_work(&mut self) {
+        if let Some(token) = self.rig_token.take() {
+            token.store(true, Ordering::Relaxed);
+        }
+        self.stop_rig_timer();
+        self.rig_gen = self.rig_gen.wrapping_add(1);
+        self.rig_state = RigState::Off;
+        self.rig_lines = None;
+        self.rig_points = Vec::new();
+        self.rig_skin_buffers = graphics::SkinUpdateBuffers::default();
+        self.rig_last_tick = None;
+        if self.rig_scrubbing {
+            self.rig_scrubbing = false;
+            let _ = ReleaseCapture();
+        }
+    }
+    unsafe fn cancel_rig_mode(&mut self) {
+        self.reset_rig_work();
+        self.rig_mode = false;
+        self.rig_message = None;
+    }
+    unsafe fn rig_error(&mut self, message: String) {
+        self.stop_rig_timer();
+        self.rig_state = RigState::Failed { message };
+        self.rig_lines = None;
+        self.rig_points = Vec::new();
+        self.rig_skin_buffers = graphics::SkinUpdateBuffers::default();
+        self.rig_last_tick = None;
+        if self.rig_scrubbing {
+            self.rig_scrubbing = false;
+            let _ = ReleaseCapture();
+        }
+    }
+    unsafe fn toggle_rig(&mut self, renderer: &Renderer) -> bool {
+        if self.rig_mode {
+            self.cancel_rig_mode();
+            return true;
+        }
+        let Some(path) = self.lib.files.get(self.idx).cloned() else {
+            return false;
+        };
+        self.rig_message = None;
+        if !rig_ui::supports_rig(&path) {
+            self.rig_message = Some(if rig_ui::is_fbx(&path) {
+                self.lang.rig_fbx_unsupported().into()
+            } else {
+                self.lang.rig_only_gltf().into()
+            });
+            return true;
+        }
+        if !matches!(self.lib.get(self.idx), Some(Ok(_))) {
+            self.rig_message = Some(self.lang.rig_model_loading().into());
+            return true;
+        }
+        self.reset_rig_work();
+        let generation = self.rig_gen;
+        self.rig_mode = true;
+        self.rig_state = RigState::Loading {
+            generation,
+            path: path.clone(),
+        };
+        self.launch_rig_load(path, generation, renderer.device.clone());
+        true
+    }
+    unsafe fn launch_rig_load(&mut self, path: PathBuf, generation: u64, device: ID3D11Device) {
+        let token = Arc::new(AtomicBool::new(false));
+        let worker_token = token.clone();
+        let tx = self.rig_tx.clone();
+        let hwnd = self.hwnd.0 as usize;
+        let worker_path = path.clone();
+        let spawned = std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    model::with_cancel(worker_token.clone(), || {
+                        let data = model::read(&worker_path, 256 << 20)?;
+                        let parent = worker_path
+                            .parent()
+                            .filter(|parent| !parent.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let loaded = crate::gltf_rig::load_gltf_rig_with_skin(&data, parent)?;
+                        let skin = if loaded
+                            .rig
+                            .meshes
+                            .iter()
+                            .any(|mesh| !mesh.indices.is_empty())
+                        {
+                            Some(graphics::build_skin_scene(
+                                &device,
+                                &loaded.rig,
+                                loaded.skin,
+                            )?)
+                        } else {
+                            None
+                        };
+                        Ok(RigLoaded {
+                            rig: loaded.rig,
+                            skin,
+                        })
+                    })
+                }))
+                .unwrap_or_else(|_| Err(tr("Rig parsing failed", "Ошибка разбора рига").into()));
+                let _ = tx.send(RigCompletion {
+                    generation,
+                    path: worker_path,
+                    result,
+                });
+                notify(HWND(hwnd as _), RIG_DONE);
+            });
+        match spawned {
+            Ok(_) => self.rig_token = Some(token),
+            Err(error) => {
+                self.rig_token = None;
+                self.rig_error(tr_owned(
+                    format!("Could not start rig load: {error}"),
+                    format!("Не удалось запустить загрузку рига: {error}"),
+                ));
+            }
+        }
+    }
+    unsafe fn activate_rig(
+        &mut self,
+        renderer: &Renderer,
+        loaded: RigLoaded,
+    ) -> std::result::Result<(), String> {
+        let RigLoaded { rig, mut skin } = loaded;
+        let scene = self
+            .lib
+            .get(self.idx)
+            .and_then(|loaded| loaded.as_ref().ok())
+            .ok_or_else(|| tr("Model is still loading", "Модель ещё загружается").to_string())?;
+        let frame = rig_ui::RigFrame::from_bounds(
+            scene.meta.bounds_min,
+            scene.meta.bounds_max,
+            scene.meta.dimensions,
+        )
+        .ok_or_else(|| tr("Invalid frame", "Некорректный кадр").to_string())?;
+        let fit = scene.fit;
+        let skin_index = rig_ui::selected_skin(&rig);
+        let links = skin_index
+            .map(|index| rig_ui::skeleton_links(&rig, index))
+            .unwrap_or_default();
+        let hierarchy = rig_ui::hierarchy_lines(&rig, skin_index, rig_ui::MAX_OVERLAY_LINES);
+        let joints = skin_index
+            .and_then(|index| rig.skins.get(index))
+            .map(|skin| skin.joints.len())
+            .unwrap_or(rig.nodes.len());
+        let title = self.lang.rig_title(joints, rig.clips.len());
+        let clip_labels = rig
+            .clips
+            .iter()
+            .enumerate()
+            .map(|(index, clip)| {
+                self.lang
+                    .rig_clip_prefix(index + 1, rig.clips.len(), &clip.name)
+            })
+            .collect();
+        let playback = rig_ui::RigPlayback::new(
+            rig.clips.len(),
+            rig.clips.first().map(|clip| clip.duration).unwrap_or(0.0),
+        );
+        let mut pose = crate::rig::Pose {
+            trs: Vec::new(),
+            local: Vec::new(),
+            global: Vec::new(),
+        };
+        if rig.clips.is_empty() {
+            rig.rest_pose_into(&mut pose);
+        } else {
+            rig.pose_into(&mut pose, 0, 0.0)
+                .map_err(|error| error.to_string())?;
+        }
+        let capacity = links.len().saturating_mul(2).max(2);
+        let mut lines = LineBatch::new(&renderer.device, capacity).map_err(|e| e.to_string())?;
+        self.rig_points.clear();
+        rig_ui::skeleton_vertices(&rig, &links, &pose, &frame, &mut self.rig_points)
+            .map_err(|error| error.to_string())?;
+        renderer
+            .update_lines(&mut lines, &self.rig_points)
+            .map_err(|e| e.to_string())?;
+        self.rig_skin_buffers = graphics::SkinUpdateBuffers::default();
+        if let Some(skin_scene) = skin.as_mut() {
+            skin_scene.fit = fit;
+            renderer
+                .update_skin(skin_scene, &rig, &pose, &frame, &mut self.rig_skin_buffers)
+                .map_err(|e| e.to_string())?;
+        }
+        let playing = playback.playing;
+        self.rig_state = RigState::Ready {
+            rig: Box::new(rig),
+            skin,
+            pose,
+            links,
+            hierarchy,
+            title,
+            clip_labels,
+            playback,
+            frame,
+        };
+        self.rig_lines = Some(lines);
+        if playing {
+            self.rig_last_tick = Some(Instant::now());
+            if !self.start_rig_timer() {
+                if let RigState::Ready { playback, .. } = &mut self.rig_state {
+                    playback.playing = false;
+                }
+            }
+        }
+        Ok(())
+    }
+    unsafe fn rig_refresh_pose(&mut self, renderer: &Renderer) -> std::result::Result<(), String> {
+        let View {
+            rig_state,
+            rig_lines,
+            rig_points,
+            rig_skin_buffers,
+            ..
+        } = self;
+        let RigState::Ready {
+            rig,
+            skin,
+            pose,
+            links,
+            playback,
+            frame,
+            ..
+        } = rig_state
+        else {
+            return Ok(());
+        };
+        let frame = *frame;
+        if rig.clips.is_empty() {
+            rig.rest_pose_into(pose);
+        } else {
+            rig.pose_into(pose, playback.clip, playback.time)
+                .map_err(|error| error.to_string())?;
+        }
+        let mut points = std::mem::take(rig_points);
+        points.clear();
+        let map_result =
+            rig_ui::skeleton_vertices(&**rig, links.as_slice(), &*pose, &frame, &mut points)
+                .map_err(|error| error.to_string());
+        let update_result = if map_result.is_ok() {
+            match rig_lines {
+                Some(lines) => renderer
+                    .update_lines(lines, &points)
+                    .map_err(|error| error.to_string()),
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        let skin_result = if map_result.is_ok() && update_result.is_ok() {
+            match skin {
+                Some(skin_scene) => renderer
+                    .update_skin(skin_scene, &**rig, &*pose, &frame, rig_skin_buffers)
+                    .map_err(|error| error.to_string()),
+                None => Ok(()),
+            }
+        } else {
+            Ok(())
+        };
+        *rig_points = points;
+        map_result?;
+        update_result?;
+        skin_result?;
+        Ok(())
+    }
+    unsafe fn rig_set_clip(&mut self, renderer: &Renderer, delta: isize) -> bool {
+        let mut stop_timer = false;
+        let mut reset_tick = false;
+        let changed = match &mut self.rig_state {
+            RigState::Ready { rig, playback, .. } => {
+                match rig_ui::step_clip(playback.clip, rig.clips.len(), delta) {
+                    Some(next) if next != playback.clip => {
+                        playback.clip = next;
+                        playback.time = 0.0;
+                        if rig_ui::RigPlayback::duration(rig, next) <= 0.0 {
+                            playback.playing = false;
+                            stop_timer = true;
+                        } else if playback.playing {
+                            reset_tick = true;
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if stop_timer {
+            self.stop_rig_timer();
+            self.rig_last_tick = None;
+        }
+        if reset_tick {
+            self.rig_last_tick = Some(Instant::now());
+        }
+        if changed {
+            if let Err(error) = self.rig_refresh_pose(renderer) {
+                self.rig_error(error);
+            }
+        }
+        changed
+    }
+    unsafe fn rig_toggle_play(&mut self, _renderer: &Renderer) -> bool {
+        let (mut start, mut stop) = (false, false);
+        let toggled = match &mut self.rig_state {
+            RigState::Ready { rig, playback, .. } => {
+                let duration = rig_ui::RigPlayback::duration(rig, playback.clip);
+                if playback.toggle(duration) {
+                    start = true;
+                } else {
+                    stop = true;
+                }
+                true
+            }
+            _ => false,
+        };
+        if !toggled {
+            return false;
+        }
+        if stop {
+            self.stop_rig_timer();
+            self.rig_last_tick = None;
+        }
+        if start {
+            self.rig_last_tick = Some(Instant::now());
+            if !self.start_rig_timer() {
+                self.rig_error(
+                    tr(
+                        "Could not start playback timer",
+                        "Не удалось запустить таймер воспроизведения",
+                    )
+                    .into(),
+                );
+            }
+        }
+        true
+    }
+    unsafe fn rig_seek(&mut self, renderer: &Renderer, x: i32) -> bool {
+        let Some(layout) = self.rig_layout() else {
+            return false;
+        };
+        let fraction = rig_ui::timeline_fraction(layout.timeline, x);
+        let changed = match &mut self.rig_state {
+            RigState::Ready { rig, playback, .. } => {
+                let duration = rig_ui::RigPlayback::duration(rig, playback.clip);
+                playback.seek(fraction, duration)
+            }
+            _ => false,
+        };
+        if changed {
+            if let Err(error) = self.rig_refresh_pose(renderer) {
+                self.rig_error(error);
+            }
+        }
+        changed
+    }
+    fn rig_layout(&self) -> Option<rig_ui::RigLayout> {
+        if self.pair || self.panel || !self.rig_mode {
+            return None;
+        }
+        let lines = match &self.rig_state {
+            RigState::Ready { hierarchy, .. } => hierarchy.len(),
+            RigState::Loading { .. } | RigState::Failed { .. } => 1,
+            RigState::Off => return None,
+        };
+        Some(rig_ui::layout(self.w, self.h, lines))
+    }
+    fn rig_hit_zone(&self, x: i32, y: i32) -> bool {
+        self.rig_layout()
+            .is_some_and(|layout| rig_ui::hit_test(&layout, x, y) != rig_ui::RigHit::None)
+    }
+    unsafe fn rig_mouse_down(&mut self, renderer: &Renderer, x: i32, y: i32) -> Option<bool> {
+        let layout = self.rig_layout()?;
+        if !matches!(&self.rig_state, RigState::Ready { .. }) {
+            return layout.panel.contains(x, y).then_some(false);
+        }
+        match rig_ui::hit_test(&layout, x, y) {
+            rig_ui::RigHit::None => None,
+            rig_ui::RigHit::Panel => Some(false),
+            rig_ui::RigHit::PrevClip => Some(self.rig_set_clip(renderer, -1)),
+            rig_ui::RigHit::NextClip => Some(self.rig_set_clip(renderer, 1)),
+            rig_ui::RigHit::PlayPause => Some(self.rig_toggle_play(renderer)),
+            rig_ui::RigHit::Timeline => {
+                let has_duration = match &self.rig_state {
+                    RigState::Ready { rig, playback, .. } => {
+                        rig_ui::RigPlayback::duration(rig, playback.clip) > 0.0
+                    }
+                    _ => false,
+                };
+                if !has_duration {
+                    return Some(false);
+                }
+                self.rig_scrubbing = true;
+                let _ = SetCapture(self.hwnd);
+                let _ = self.rig_seek(renderer, x);
+                Some(true)
+            }
+        }
+    }
+    unsafe fn rig_timer_tick(&mut self, renderer: &Renderer) -> bool {
+        let now = Instant::now();
+        let last = self.rig_last_tick;
+        self.rig_last_tick = Some(now);
+        let dt = last
+            .map(|last| now.saturating_duration_since(last).as_secs_f32())
+            .unwrap_or(0.0);
+        let mut need_pose = false;
+        let mut stop = false;
+        if let RigState::Ready { rig, playback, .. } = &mut self.rig_state {
+            if !playback.playing {
+                stop = true;
+            } else {
+                let duration = rig_ui::RigPlayback::duration(rig, playback.clip);
+                if duration <= 0.0 {
+                    playback.playing = false;
+                    stop = true;
+                } else if playback.advance(dt, duration) {
+                    need_pose = true;
+                }
+            }
+        } else {
+            stop = true;
+        }
+        if stop {
+            self.stop_rig_timer();
+        }
+        if need_pose {
+            if let Err(error) = self.rig_refresh_pose(renderer) {
+                self.rig_error(error);
+            }
+            return true;
+        }
+        false
+    }
+    unsafe fn paint_rig(&self, dc: HDC) {
+        let Some(layout) = self.rig_layout() else {
+            return;
+        };
+        let panel = srect(layout.panel);
+        fill(dc, panel, 0x202020);
+        fill(
+            dc,
+            rect(panel.left, panel.top, panel.right - panel.left, 1),
+            0x606060,
+        );
+        let header = rect(
+            panel.left + 8,
+            panel.top + 4,
+            panel.right - panel.left - 16,
+            22,
+        );
+        match &self.rig_state {
+            RigState::Loading { path, .. } => {
+                let message = self.lang.rig_loading(&name(path));
+                text(dc, header, &message, false, true);
+            }
+            RigState::Failed { message } => {
+                let message = self.lang.rig_failed(message);
+                text(dc, header, &message, false, true);
+            }
+            RigState::Ready {
+                rig,
+                hierarchy,
+                title,
+                clip_labels,
+                playback,
+                ..
+            } => {
+                text_cached(dc, header, title, false, true);
+                let rows = (((panel.bottom - (panel.top + 26)) / 18).max(0) as usize)
+                    .min(rig_ui::MAX_OVERLAY_LINES + 1);
+                for (i, line) in hierarchy.iter().take(rows).enumerate() {
+                    let row = rect(
+                        panel.left + 8,
+                        panel.top + 26 + i as i32 * 18,
+                        panel.right - panel.left - 16,
+                        18,
+                    );
+                    text_cached(dc, row, line, false, false);
+                }
+                let bar = srect(layout.bar);
+                fill(dc, bar, 0x181818);
+                let strip = rect(bar.left, bar.top - 22, bar.right - bar.left, 20);
+                fill(dc, strip, 0x181818);
+                let duration = rig_ui::RigPlayback::duration(rig, playback.clip);
+                let label_rect = rect(
+                    strip.left + 6,
+                    strip.top,
+                    strip.right - strip.left - 12,
+                    strip.bottom - strip.top,
+                );
+                match clip_labels.get(playback.clip) {
+                    Some(prefix) => {
+                        let mut buffer = Utf16Text::<192>::new();
+                        let _ = write!(
+                            &mut buffer,
+                            "{prefix}{:.2} / {:.2}{}",
+                            playback.time,
+                            duration,
+                            self.lang.rig_time_unit()
+                        );
+                        let len = buffer.len;
+                        text_units(dc, label_rect, &mut buffer.units[..len], false, true);
+                    }
+                    None => text_cached(dc, label_rect, self.lang.rig_no_clips(), false, true),
+                }
+                let play_enabled = duration > 0.0;
+                let play_label = if playback.playing {
+                    self.lang.rig_pause()
+                } else {
+                    self.lang.rig_play()
+                };
+                fill(
+                    dc,
+                    srect(layout.play),
+                    if play_enabled { 0x383838 } else { 0x181818 },
+                );
+                text_cached(dc, srect(layout.play), play_label, true, play_enabled);
+                let clips_enabled = rig.clips.len() > 1;
+                fill(
+                    dc,
+                    srect(layout.prev),
+                    if clips_enabled { 0x383838 } else { 0x181818 },
+                );
+                text_cached(dc, srect(layout.prev), "<", true, clips_enabled);
+                fill(
+                    dc,
+                    srect(layout.next),
+                    if clips_enabled { 0x383838 } else { 0x181818 },
+                );
+                text_cached(dc, srect(layout.next), ">", true, clips_enabled);
+                let timeline = srect(layout.timeline);
+                fill(dc, timeline, 0x303030);
+                if duration > 0.0 {
+                    let fraction = (playback.time / duration).clamp(0.0, 1.0);
+                    let width = ((timeline.right - timeline.left) as f32 * fraction).round() as i32;
+                    fill(
+                        dc,
+                        rect(
+                            timeline.left,
+                            timeline.top,
+                            width,
+                            timeline.bottom - timeline.top,
+                        ),
+                        0xffffff,
+                    );
+                }
+            }
+            RigState::Off => {}
+        }
+    }
     unsafe fn folder(&mut self, path: PathBuf) {
         let dir = if path.is_dir() {
             path.clone()
@@ -845,6 +3247,11 @@ impl View {
         self.select(idx, 1);
     }
     unsafe fn select(&mut self, idx: usize, dir: isize) {
+        if self.rig_mode || self.rig_token.is_some() || !matches!(&self.rig_state, RigState::Off) {
+            self.cancel_rig_mode();
+        } else {
+            self.rig_message = None;
+        }
         self.pending = Some((Instant::now(), self.lib.get(idx).is_some()));
         self.idx = idx;
         self.direction = dir;
@@ -885,13 +3292,14 @@ impl View {
         let file = name(&path);
         let title = HSTRING::from(self.lang.delete_title());
         let question = HSTRING::from(self.lang.confirm_delete(&file));
-        if MessageBoxW(
+        let answer = MessageBoxW(
             self.hwnd,
             &question,
             &title,
             MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
-        ) != IDYES
-        {
+        );
+        repost_modal(self.hwnd);
+        if answer != IDYES {
             return;
         }
         let recycled = match shell::recycle(&path) {
@@ -899,22 +3307,23 @@ impl View {
             Err(error) => {
                 let message = HSTRING::from(self.lang.delete_failed(&file, &error));
                 MessageBoxW(self.hwnd, &message, &title, MB_OK | MB_ICONERROR);
+                repost_modal(self.hwnd);
                 return;
             }
         };
         self.lib.remove(self.idx);
         let next = self.idx.min(self.lib.files.len().saturating_sub(1));
         self.select(next, 1);
+        let now_ms = self.now_ms();
         self.notice = Some(Notice {
             message: self.lang.deleted_to_recycle_bin(&file),
             file,
             undo: recycled,
-            remaining_ms: NOTICE_TIME,
-            last: Instant::now(),
-            paused: false,
-            button_hover: false,
+            timer: NoticeTimer::new(now_ms),
         });
-        let _ = SetTimer(self.hwnd, NOTICE_TIMER, NOTICE_TICK, None);
+        if !self.start_notice_timer() {
+            self.notice = None;
+        }
     }
     unsafe fn undo_delete(&mut self) {
         let Some(notice) = self.notice.take() else {
@@ -927,12 +3336,127 @@ impl View {
                 let title = HSTRING::from(self.lang.delete_title());
                 let message = HSTRING::from(self.lang.restore_failed(&notice.file, &error));
                 MessageBoxW(self.hwnd, &message, &title, MB_OK | MB_ICONERROR);
+                repost_modal(self.hwnd);
                 let mut notice = notice;
-                notice.last = Instant::now();
-                notice.paused = false;
-                notice.button_hover = false;
+                notice.timer.resume(self.now_ms());
                 self.notice = Some(notice);
-                let _ = SetTimer(self.hwnd, NOTICE_TIMER, NOTICE_TICK, None);
+                if !self.start_notice_timer() {
+                    self.notice = None;
+                }
+            }
+        }
+    }
+    unsafe fn begin_rename(&mut self) {
+        if self.pair {
+            return;
+        }
+        let Some(path) = self.lib.files.get(self.idx).cloned() else {
+            return;
+        };
+        let outcome = rename_ui::open(self.hwnd, &path, self.font);
+        if outcome.quit || self.hwnd.is_invalid() || !IsWindow(self.hwnd).as_bool() {
+            return;
+        }
+        repost_modal(self.hwnd);
+        let Some(new_path) = outcome.path else {
+            return;
+        };
+        if new_path != path && self.lib.files.get(self.idx) == Some(&path) {
+            if self.rig_mode
+                || self.rig_token.is_some()
+                || !matches!(&self.rig_state, RigState::Off)
+            {
+                self.cancel_rig_mode();
+            }
+            self.lib.set_path(self.idx, new_path.clone());
+            let title = format!("{}  —  StoneMesh Viewer", name(&new_path));
+            let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
+            self.plan();
+        }
+    }
+    unsafe fn request_close(&mut self) {
+        if self.paste.is_some() {
+            // shortcut: OS forced shutdown can still kill the one-shot paste worker;
+            // normal close waits for PASTE_DONE and the final receiver wait in run().
+            self.close_pending = true;
+        } else {
+            self.cancel_rig_mode();
+            self.cancel_pair_token();
+            self.cancel_pair_compare();
+            PostQuitMessage(0);
+        }
+    }
+    unsafe fn refresh(&mut self) {
+        if let Some(path) = self.lib.files.get(self.idx).cloned() {
+            self.folder(path);
+        } else if !self.dir.as_os_str().is_empty() {
+            self.folder(self.dir.clone());
+        }
+    }
+    unsafe fn show_properties(&mut self) {
+        let Some(path) = self.lib.files.get(self.idx).cloned() else {
+            return;
+        };
+        let result = shell::properties(self.hwnd, &path);
+        repost_modal(self.hwnd);
+        if let Err(error) = result {
+            let title = HSTRING::from(tr("Properties", "Свойства"));
+            let message = HSTRING::from(error);
+            MessageBoxW(self.hwnd, &message, &title, MB_OK | MB_ICONERROR);
+            repost_modal(self.hwnd);
+        }
+    }
+    unsafe fn clipboard_error(&self, error: &str) {
+        let title = HSTRING::from(tr("Clipboard", "Буфер обмена"));
+        let message = HSTRING::from(error);
+        MessageBoxW(self.hwnd, &message, &title, MB_OK | MB_ICONERROR);
+        repost_modal(self.hwnd);
+    }
+    unsafe fn copy_current(&mut self, cut: bool) {
+        let Some(path) = self.lib.files.get(self.idx).cloned() else {
+            return;
+        };
+        if let Err(error) = shell::copy_to_clipboard(self.hwnd, &path, cut) {
+            self.clipboard_error(&error);
+        }
+    }
+    unsafe fn paste_clipboard(&mut self) {
+        if self.pair || self.paste.is_some() || self.dir.as_os_str().is_empty() {
+            return;
+        }
+        let (work, clipboard) = match shell::prepare_paste(self.hwnd, &self.dir) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return,
+            Err(error) => {
+                self.clipboard_error(&error);
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel::<shell::PasteOutcome>();
+        let hwnd = self.hwnd.0 as usize;
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work.execute()))
+                .unwrap_or_else(|_| shell::PasteOutcome {
+                    done: 0,
+                    error: Some(tr("Paste failed", "Ошибка вставки").to_string()),
+                });
+            let _ = tx.send(outcome);
+            notify(HWND(hwnd as _), PASTE_DONE);
+        });
+        match spawned {
+            Ok(_) => {
+                self.paste = Some(PasteJob {
+                    rx,
+                    dir: self.dir.clone(),
+                    clipboard,
+                });
+            }
+            Err(error) => {
+                let message = tr_owned(
+                    format!("Could not start paste: {error}"),
+                    format!("Не удалось запустить вставку: {error}"),
+                );
+                self.clipboard_error(&message);
             }
         }
     }
@@ -969,9 +3493,53 @@ impl View {
             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         );
     }
+    unsafe fn sync_blender_tooltip(&mut self) {
+        if let Some(tip) = &mut self.blender_tip {
+            tip.set_visible(self.panel && !self.pair && blender_visible(self.w));
+        }
+    }
+    unsafe fn refresh_blender_tooltip_text(&mut self) {
+        if let Some(tip) = &mut self.blender_tip {
+            tip.set_text(self.lang.open_in_blender());
+        }
+    }
+    unsafe fn open_in_blender(&self) {
+        let (message, icon) = match self.lib.files.get(self.idx) {
+            Some(path) => match blender::open_model(path) {
+                Ok(()) => return,
+                Err(blender::BlenderError::UnsupportedFormat) => {
+                    (self.lang.blender_unsupported().to_owned(), MB_ICONWARNING)
+                }
+                Err(blender::BlenderError::MissingModel) => {
+                    (self.lang.blender_missing_file().to_owned(), MB_ICONWARNING)
+                }
+                Err(blender::BlenderError::BlenderNotFound) => (
+                    self.lang.blender_not_found().to_owned(),
+                    MB_ICONINFORMATION,
+                ),
+                Err(blender::BlenderError::LaunchFailed(error)) => {
+                    (self.lang.blender_launch_failed(&error), MB_ICONERROR)
+                }
+            },
+            None => (
+                self.lang.blender_unsupported().to_owned(),
+                MB_ICONWARNING,
+            ),
+        };
+        let title = HSTRING::from("Blender");
+        let message = HSTRING::from(message);
+        MessageBoxW(self.hwnd, &message, &title, MB_OK | icon);
+        repost_modal(self.hwnd);
+    }
     unsafe fn paint(&self, dc: HDC) {
         let old = SelectObject(dc, self.font);
         SetBkMode(dc, TRANSPARENT);
+        if self.pair {
+            self.paint_pair(dc);
+            self.paint_notice(dc);
+            SelectObject(dc, old);
+            return;
+        }
         let (w, h) = (self.w, self.h);
         let status = match self.lib.get(self.idx) {
             Some(Ok(s)) => {
@@ -990,10 +3558,23 @@ impl View {
             fill(dc, rect(0, 0, w, h), 0);
             text(dc, rect(20, h / 2 - 24, w - 40, 48), &s, true, true)
         }
+        if let Some(label) = model_label(
+            self.lib.files.get(self.idx).map(PathBuf::as_path),
+            self.pair,
+            self.panel,
+        ) {
+            if let Some(r) = label_rect(w, h) {
+                label_text(dc, r, &label);
+            }
+        }
         if self.panel {
             fill(dc, rect(0, 0, w, BOTTOM), 0x181818);
             let (mx, my) = self.hover;
-            for (x, label) in [(8, self.lang.up()), (108, self.lang.open())] {
+            for (x, label) in [
+                (8, self.lang.up()),
+                (108, self.lang.open()),
+                (208, self.lang.pair_button()),
+            ] {
                 fill(
                     dc,
                     rect(x, 6, 94, 32),
@@ -1005,10 +3586,14 @@ impl View {
                 );
                 text(dc, rect(x, 6, 94, 32), label, true, true);
             }
+            if blender_visible(w) {
+                draw_blender(dc, over_blender(mx, my));
+            }
             let counter_x = counter_x(w);
+            let dir_x = dir_text_x(w);
             text(
                 dc,
-                rect(220, 2, (counter_x - 8 - 220).max(0), 40),
+                rect(dir_x, 2, (counter_x - 8 - dir_x).max(0), 40),
                 &self.dir.to_string_lossy(),
                 false,
                 true,
@@ -1127,38 +3712,29 @@ impl View {
                 );
             }
         }
-        if let Some(notice) = &self.notice {
-            let r = notice_rect(w);
-            fill(dc, r, 0x303030);
-            fill(dc, rect(r.left, r.top, r.right - r.left, 1), 0x606060);
-            let button = notice_button_rect(w);
-            let over = notice.button_hover || in_rect(button, self.hover.0, self.hover.1);
-            fill(dc, button, if over { 0x555555 } else { 0x404040 });
-            text(dc, button, self.lang.cancel(), true, true);
-            text(
-                dc,
-                RECT {
-                    left: r.left + 16,
-                    top: r.top,
-                    right: button.left - 12,
-                    bottom: r.bottom - 4,
-                },
-                &notice.message,
-                false,
-                true,
-            );
-            let bar_y = r.bottom - 4;
-            let width = r.right - r.left;
-            fill(dc, rect(r.left, bar_y, width, 4), 0x181818);
-            let progress =
-                ((width as f32) * notice.remaining_ms as f32 / NOTICE_TIME as f32).round() as i32;
-            if progress > 0 {
-                fill(dc, rect(r.left, bar_y, progress, 4), 0xffffff);
+        if self.rig_mode && !self.panel {
+            self.paint_rig(dc);
+        } else if !self.rig_mode {
+            if let Some(message) = &self.rig_message {
+                let width = (w - 40).max(0).min(600);
+                if width > 0 {
+                    let r = rect((w - width) / 2, h - 72, width, 30);
+                    fill(dc, r, 0x202020);
+                    fill(dc, rect(r.left, r.top, r.right - r.left, 1), 0x606060);
+                    text(
+                        dc,
+                        rect(r.left + 10, r.top, r.right - r.left - 20, r.bottom - r.top),
+                        message,
+                        true,
+                        true,
+                    );
+                }
             }
         }
+        self.paint_notice(dc);
         SelectObject(dc, old);
     }
-    unsafe fn event(&mut self, msg: &MSG) -> bool {
+    unsafe fn event(&mut self, msg: &MSG, renderer: &Renderer) -> bool {
         if msg.hwnd != self.hwnd {
             let _ = TranslateMessage(msg);
             DispatchMessageW(msg);
@@ -1177,8 +3753,16 @@ impl View {
                 self.edges = saved.edges;
                 self.textures = saved.textures;
                 if self.lang != previous_lang {
+                    if self.rig_mode
+                        || self.rig_token.is_some()
+                        || !matches!(&self.rig_state, RigState::Off)
+                    {
+                        self.cancel_rig_mode();
+                    }
+                    self.rig_message = None;
                     self.lib.clear_errors();
                     self.plan();
+                    self.refresh_blender_tooltip_text();
                 }
                 return true;
             }
@@ -1199,61 +3783,355 @@ impl View {
                 }
                 return redraw;
             }
-            WM_KEYDOWN => {
-                let first = msg.lParam.0 & (1 << 30) == 0;
-                match key {
-                    27 => PostQuitMessage(0),
-                    37 => self.step(-1),
-                    39 => self.step(1),
-                    46 if first => self.delete_current(),
-                    67 if first => {
-                        self.edges = !self.edges;
-                        self.save_view_settings();
+            RIG_DONE => {
+                let mut redraw = false;
+                while let Ok(done) = self.rig_rx.try_recv() {
+                    let loading = match &self.rig_state {
+                        RigState::Loading { generation, path } => {
+                            Some((*generation, path.as_path()))
+                        }
+                        _ => None,
+                    };
+                    let current_path = self.lib.files.get(self.idx).map(PathBuf::as_path);
+                    let cancelled = self
+                        .rig_token
+                        .as_ref()
+                        .is_some_and(|token| token.load(Ordering::Relaxed));
+                    if !rig_ui::accepts_completion(
+                        self.rig_mode,
+                        cancelled,
+                        loading,
+                        current_path,
+                        done.generation,
+                        &done.path,
+                    ) {
+                        continue;
                     }
-                    86 if first => {
-                        self.textures = !self.textures;
-                        self.save_view_settings();
+                    self.rig_token = None;
+                    match done.result {
+                        Ok(loaded) => {
+                            if let Err(message) = self.activate_rig(renderer, loaded) {
+                                self.rig_state = RigState::Failed { message };
+                                self.rig_lines = None;
+                                self.rig_points = Vec::new();
+                                self.rig_skin_buffers = graphics::SkinUpdateBuffers::default();
+                                self.stop_rig_timer();
+                            }
+                            redraw = true;
+                        }
+                        Err(message) => {
+                            self.rig_state = RigState::Failed { message };
+                            self.rig_lines = None;
+                            self.rig_points = Vec::new();
+                            self.rig_skin_buffers = graphics::SkinUpdateBuffers::default();
+                            redraw = true;
+                        }
                     }
-                    79 if first && GetKeyState(17) < 0 => {
-                        if let Some(p) = pick(self.hwnd) {
-                            self.folder(p)
+                }
+                return redraw;
+            }
+            PAIR_DONE => {
+                let mut redraw = false;
+                while let Ok(done) = self.pair_rx.try_recv() {
+                    let running = self.pair_running.take();
+                    let cancelled = running
+                        .as_ref()
+                        .is_some_and(|token| token.load(Ordering::Relaxed));
+                    let current = match &self.pair_state {
+                        PairState::Loading { generation } => Some(*generation),
+                        _ => None,
+                    };
+                    if !cancelled && current == Some(done.generation) {
+                        self.pair_state = match done.result {
+                            Ok(ready) => PairState::Ready(Box::new(ready)),
+                            Err(failure) => PairState::Failed(failure),
+                        };
+                        self.clear_pair_compare();
+                        redraw = true;
+                    }
+                }
+                if self.pair_running.is_none() {
+                    if let Some(request) = self.pair_pending.take() {
+                        self.launch_pair_request(request, renderer);
+                        redraw = true;
+                    }
+                }
+                return redraw;
+            }
+            PAIR_STEP => {
+                let stage = matches!(
+                    &self.pair_compare,
+                    Some(PairCompare::Reference { .. }) | Some(PairCompare::Candidate { .. })
+                );
+                if !stage {
+                    return false;
+                }
+                let Some(state) = self.pair_compare.take() else {
+                    return false;
+                };
+                match state {
+                    PairCompare::Reference {
+                        generation,
+                        token,
+                        camera,
+                        viewport,
+                        frame,
+                    } => {
+                        if token.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        let rendered = {
+                            let PairState::Ready(ready) = &self.pair_state else {
+                                return false;
+                            };
+                            renderer.render_passes(&ready.source, &frame)
+                        };
+                        match rendered {
+                            Ok(reference) => {
+                                self.pair_compare = Some(PairCompare::Candidate {
+                                    generation,
+                                    token,
+                                    camera,
+                                    viewport,
+                                    frame,
+                                    reference,
+                                });
+                                notify(self.hwnd, PAIR_STEP);
+                                return true;
+                            }
+                            Err(error) => {
+                                self.pair_compare = Some(PairCompare::Done {
+                                    result: Err(CompareError::RenderFailed(error.to_string())),
+                                    camera,
+                                    viewport,
+                                });
+                                return true;
+                            }
+                        }
+                    }
+                    PairCompare::Candidate {
+                        generation,
+                        token,
+                        camera,
+                        viewport,
+                        frame,
+                        reference,
+                    } => {
+                        if token.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        let rendered = {
+                            let PairState::Ready(ready) = &self.pair_state else {
+                                return false;
+                            };
+                            renderer.render_passes(&ready.candidate, &frame)
+                        };
+                        match rendered {
+                            Ok(candidate) => {
+                                let options = CompareOptions::default();
+                                let limits = CompareLimits::default();
+                                let tx = self.compare_tx.clone();
+                                let hwnd = self.hwnd.0 as usize;
+                                let worker_token = token.clone();
+                                let spawned = std::thread::Builder::new()
+                                    .stack_size(4 << 20)
+                                    .spawn(move || {
+                                        let result = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| {
+                                                model::with_cancel(worker_token.clone(), || {
+                                                    compare::compare_view(
+                                                        &reference, &candidate, &options, &limits,
+                                                    )
+                                                })
+                                            }),
+                                        )
+                                        .unwrap_or_else(|_| {
+                                            Err(CompareError::RenderFailed(
+                                                tr("Comparison failed", "Ошибка сравнения").into(),
+                                            ))
+                                        });
+                                        let _ = tx.send(CompareCompletion { generation, result });
+                                        notify(HWND(hwnd as _), PAIR_COMPARE_DONE);
+                                    });
+                                match spawned {
+                                    Ok(_) => {
+                                        self.pair_compare = Some(PairCompare::Metrics {
+                                            generation,
+                                            token,
+                                            camera,
+                                            viewport,
+                                        });
+                                    }
+                                    Err(error) => {
+                                        self.pair_compare = Some(PairCompare::Done {
+                                            result: Err(CompareError::RenderFailed(
+                                                error.to_string(),
+                                            )),
+                                            camera,
+                                            viewport,
+                                        });
+                                    }
+                                }
+                                return true;
+                            }
+                            Err(error) => {
+                                self.pair_compare = Some(PairCompare::Done {
+                                    result: Err(CompareError::RenderFailed(error.to_string())),
+                                    camera,
+                                    viewport,
+                                });
+                                return true;
+                            }
                         }
                     }
                     _ => return false,
                 }
             }
+            PAIR_COMPARE_DONE => {
+                let mut redraw = false;
+                while let Ok(done) = self.compare_rx.try_recv() {
+                    let (generation, token, camera, viewport) = match &self.pair_compare {
+                        Some(PairCompare::Metrics {
+                            generation,
+                            token,
+                            camera,
+                            viewport,
+                        }) => (*generation, token.clone(), *camera, *viewport),
+                        _ => continue,
+                    };
+                    if done.generation != generation || token.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    self.pair_compare = Some(PairCompare::Done {
+                        result: done.result,
+                        camera,
+                        viewport,
+                    });
+                    redraw = true;
+                }
+                return redraw;
+            }
+            PASTE_DONE => {
+                let received = match &self.paste {
+                    Some(job) => job.rx.try_recv(),
+                    None => return false,
+                };
+                let outcome = match received {
+                    Ok(outcome) => outcome,
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(mpsc::TryRecvError::Disconnected) => shell::PasteOutcome {
+                        done: 0,
+                        error: Some(tr("Paste failed", "Ошибка вставки").to_string()),
+                    },
+                };
+                let Some(job) = self.paste.take() else {
+                    return false;
+                };
+                let done = outcome.done;
+                let closing = self.close_pending;
+                let mut redraw = false;
+                if done > 0 && !closing && !self.pair && same_path(&self.dir, &job.dir) {
+                    self.refresh();
+                    redraw = true;
+                }
+                if outcome.error.is_none() && done > 0 {
+                    shell::clear_cut_clipboard(self.hwnd, job.clipboard);
+                }
+                if let Some(error) = outcome.error {
+                    let message = if done > 0 {
+                        tr_owned(
+                            format!(
+                                "{done} file(s) were processed before the error. The remaining files were not pasted; select and copy them again:\n{error}"
+                            ),
+                            format!(
+                                "Обработано файлов до ошибки: {done}. Остальные файлы не вставлены; выберите и скопируйте их заново:\n{error}"
+                            ),
+                        )
+                    } else {
+                        error
+                    };
+                    if !self.hwnd.is_invalid() && IsWindow(self.hwnd).as_bool() {
+                        self.clipboard_error(&message);
+                    }
+                }
+                if closing {
+                    self.cancel_rig_mode();
+                    self.cancel_pair_token();
+                    self.cancel_pair_compare();
+                    PostQuitMessage(0);
+                    return false;
+                }
+                return redraw;
+            }
+            WM_SYSKEYDOWN
+                if key == 13
+                    && GetKeyState(18) < 0
+                    && msg.lParam.0 & (1 << 30) == 0
+                    && !self.pair =>
+            {
+                self.show_properties();
+            }
+            WM_KEYDOWN => {
+                let first = msg.lParam.0 & (1 << 30) == 0;
+                if self.pair {
+                    match key {
+                        27 => self.exit_pair(),
+                        66 if first => self.pair_side = self.pair_side.toggled(),
+                        74 if first => self.jump_to_worst(),
+                        67 if first => {
+                            self.edges = !self.edges;
+                            self.save_view_settings();
+                        }
+                        86 if first => {
+                            self.textures = !self.textures;
+                            self.save_view_settings();
+                        }
+                        _ => return false,
+                    }
+                } else {
+                    let ctrl = GetKeyState(17) < 0;
+                    match key {
+                        27 if self.rig_mode => return self.toggle_rig(renderer),
+                        27 => self.request_close(),
+                        32 if first && !ctrl && self.rig_mode => {
+                            return self.rig_toggle_play(renderer)
+                        }
+                        37 => self.step(-1),
+                        39 => self.step(1),
+                        46 if first => self.delete_current(),
+                        67 if first && ctrl => self.copy_current(false),
+                        67 if first => {
+                            self.edges = !self.edges;
+                            self.save_view_settings();
+                        }
+                        80 if first => self.enter_pair(),
+                        82 if first && !ctrl => return self.toggle_rig(renderer),
+                        219 if first && self.rig_mode => return self.rig_set_clip(renderer, -1),
+                        221 if first && self.rig_mode => return self.rig_set_clip(renderer, 1),
+                        86 if first && ctrl => self.paste_clipboard(),
+                        86 if first => {
+                            self.textures = !self.textures;
+                            self.save_view_settings();
+                        }
+                        88 if first && ctrl => self.copy_current(true),
+                        79 if first && ctrl => {
+                            if let Some(p) = pick(self.hwnd) {
+                                self.folder(p)
+                            }
+                        }
+                        90 if first && ctrl => self.undo_delete(),
+                        113 if first => self.begin_rename(),
+                        116 if first => self.refresh(),
+                        _ => return false,
+                    }
+                }
+            }
             WM_TIMER if msg.wParam.0 == NOTICE_TIMER => {
-                let now = Instant::now();
+                let now_ms = self.now_ms();
                 let mut cursor = POINT::default();
                 let pos = (GetCursorPos(&mut cursor).is_ok()
                     && ScreenToClient(self.hwnd, &mut cursor).as_bool())
                 .then_some((cursor.x, cursor.y));
-                let mut redraw = false;
-                let mut clear = false;
-                if let Some(notice) = &mut self.notice {
-                    let dt = now
-                        .duration_since(notice.last)
-                        .as_millis()
-                        .min(u32::MAX as u128) as u32;
-                    notice.last = now;
-                    let over_notice =
-                        pos.is_some_and(|(cx, cy)| in_rect(notice_rect(self.w), cx, cy));
-                    let over_button =
-                        pos.is_some_and(|(cx, cy)| in_rect(notice_button_rect(self.w), cx, cy));
-                    redraw = notice.paused != over_notice || notice.button_hover != over_button;
-                    notice.paused = over_notice;
-                    notice.button_hover = over_button;
-                    if !over_notice {
-                        if dt >= notice.remaining_ms {
-                            clear = true;
-                        } else {
-                            notice.remaining_ms -= dt;
-                            redraw = true;
-                        }
-                    }
-                } else {
-                    let _ = KillTimer(self.hwnd, NOTICE_TIMER);
-                }
                 if let Some((cx, cy)) = pos {
                     if (0..self.w).contains(&cx) && (0..self.h).contains(&cy) {
                         self.hover = (cx, cy);
@@ -1261,16 +4139,47 @@ impl View {
                         self.hover = (-1, -1);
                     }
                 }
-                if clear {
-                    self.notice = None;
+                let mut redraw = self.sync_notice_hover(pos, now_ms);
+                let (over_notice, over_button) = notice_hit(self.w, pos);
+                let hwnd = self.hwnd;
+                let step = match &mut self.notice {
+                    Some(notice) => notice.timer.tick(now_ms, over_notice, over_button),
+                    None => {
+                        let _ = KillTimer(hwnd, NOTICE_TIMER);
+                        return redraw;
+                    }
+                };
+                match step {
+                    NoticeStep::Idle => {}
+                    NoticeStep::Redraw => redraw = true,
+                    NoticeStep::Clear => {
+                        self.notice = None;
+                        let _ = KillTimer(hwnd, NOTICE_TIMER);
+                        redraw = true;
+                    }
                 }
-                return redraw || clear;
+                return redraw;
             }
+            WM_TIMER if msg.wParam.0 == RIG_TIMER => return self.rig_timer_tick(renderer),
             WM_LBUTTONDBLCLK if self.notice.is_some() && in_rect(notice_rect(self.w), x, y) => {}
-            WM_LBUTTONDBLCLK if !self.panel => self.toggle(),
+            WM_LBUTTONDBLCLK if self.pair => {}
+            WM_LBUTTONDBLCLK if !self.panel => {
+                if !self.rig_hit_zone(x, y) {
+                    self.toggle();
+                }
+            }
             WM_LBUTTONDOWN if self.notice.is_some() && in_rect(notice_rect(self.w), x, y) => {
                 if in_rect(notice_button_rect(self.w), x, y) {
                     self.undo_delete();
+                }
+            }
+            WM_LBUTTONDOWN if self.pair => self.pair_click(x, y, renderer),
+            WM_RBUTTONDOWN if self.pair => {
+                let bar_h = pair_layout(self.w).bar_h;
+                if y >= bar_h && y < self.h - PAIR_INFO_H {
+                    self.drag = msg.message;
+                    self.last = (x, y);
+                    SetCapture(self.hwnd);
                 }
             }
             WM_LBUTTONDOWN if self.panel => {
@@ -1283,6 +4192,13 @@ impl View {
                     let _ = settings_ui::open(self.hwnd);
                     return false;
                 }
+                if blender_hit(self.w, x, y) {
+                    if let Some(tip) = &self.blender_tip {
+                        tip.pop();
+                    }
+                    self.open_in_blender();
+                    return false;
+                }
                 if y < HEADER_H {
                     if (8..102).contains(&x) {
                         if let Some(dir) = self.dir.parent() {
@@ -1292,6 +4208,8 @@ impl View {
                         if let Some(p) = pick(self.hwnd) {
                             self.folder(p)
                         }
+                    } else if (208..302).contains(&x) {
+                        self.enter_pair();
                     }
                 } else if y < TOP {
                     if let Some(dir) = self.dirs.get(self.dir_start + (x / TILE) as usize) {
@@ -1305,39 +4223,73 @@ impl View {
                 }
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN if !self.panel => {
+                if msg.message == WM_LBUTTONDOWN {
+                    if let Some(handled) = self.rig_mouse_down(renderer, x, y) {
+                        return handled;
+                    }
+                }
                 self.drag = msg.message;
                 self.last = (x, y);
                 SetCapture(self.hwnd);
                 return false;
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                let was_scrub = self.rig_scrubbing;
+                self.rig_scrubbing = false;
                 let close =
                     self.close_pressed && msg.message == WM_LBUTTONUP && over_close(self.w, x, y);
                 self.close_pressed = false;
                 self.drag = 0;
                 let _ = ReleaseCapture();
                 if close {
-                    PostQuitMessage(0);
+                    self.request_close();
                 }
-                return false;
+                return was_scrub;
             }
             WM_MOUSEMOVE => {
+                let previous_hover = self.hover;
                 self.hover = (x, y);
+                let now_ms = self.now_ms();
+                let notice_redraw = self.sync_notice_hover(Some((x, y)), now_ms);
+                if self.rig_scrubbing {
+                    if self.rig_layout().is_some() {
+                        let _ = self.rig_seek(renderer, x);
+                        return true;
+                    }
+                    self.rig_scrubbing = false;
+                }
                 if self.drag != 0 {
                     let (dx, dy) = ((x - self.last.0) as f32, (y - self.last.1) as f32);
                     self.last = (x, y);
-                    if self.drag == WM_LBUTTONDOWN {
-                        self.cam.yaw -= dx * 0.009;
-                        self.cam.pitch += dy * 0.009;
+                    let cam = if self.pair {
+                        &mut self.pair_cam
                     } else {
-                        self.cam.x += dx * 2. / self.w as f32;
-                        self.cam.y -= dy * 2. / self.h as f32;
+                        &mut self.cam
+                    };
+                    if self.drag == WM_LBUTTONDOWN {
+                        cam.yaw -= dx * 0.009;
+                        cam.pitch += dy * 0.009;
+                    } else {
+                        cam.x += dx * 2. / self.w as f32;
+                        cam.y -= dy * 2. / self.h as f32;
                     }
+                } else if self.pair {
+                    let layout = pair_layout(self.w);
+                    let before = pair_button_at(&layout, previous_hover.0, previous_hover.1);
+                    let after = pair_button_at(&layout, x, y);
+                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as _,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: self.hwnd,
+                        ..Default::default()
+                    });
+                    return before != after || notice_redraw;
                 } else {
                     let show = self.close_pressed || y < 7 || (self.panel && y < BOTTOM);
                     if show != self.panel {
                         self.panel = show;
                         self.plan();
+                        self.sync_blender_tooltip();
                         let mut cursor = POINT::default();
                         if show
                             && GetCursorPos(&mut cursor).is_ok()
@@ -1351,19 +4303,52 @@ impl View {
                             });
                         }
                     } else if !show {
-                        return false;
+                        return notice_redraw;
+                    }
+                }
+                if self.panel && self.drag == 0 {
+                    if let Some(tip) = &self.blender_tip {
+                        tip.relay(msg);
                     }
                 }
             }
+            WM_MOUSELEAVE if self.pair => {
+                let now_ms = self.now_ms();
+                let notice_redraw = self.sync_notice_hover(None, now_ms);
+                let layout = pair_layout(self.w);
+                let was = pair_button_at(&layout, self.hover.0, self.hover.1).is_some()
+                    || (self.notice.is_some()
+                        && in_rect(notice_button_rect(self.w), self.hover.0, self.hover.1));
+                self.hover = (-1, -1);
+                if !was && !notice_redraw {
+                    return false;
+                }
+            }
             WM_MOUSELEAVE if self.panel => {
+                let now_ms = self.now_ms();
+                let _ = self.sync_notice_hover(None, now_ms);
                 self.panel = false;
+                self.sync_blender_tooltip();
                 self.plan()
+            }
+            WM_MOUSELEAVE if self.notice.is_some() => {
+                self.hover = (-1, -1);
+                let now_ms = self.now_ms();
+                return self.sync_notice_hover(None, now_ms);
             }
             WM_MOUSEWHEEL => {
                 self.wheel += (msg.wParam.0 >> 16) as i16 as i32;
                 let n = self.wheel / 120;
                 self.wheel %= 120;
                 if n == 0 {
+                    return false;
+                }
+                if self.pair {
+                    if key & 8 != 0 {
+                        self.pair_cam.zoom =
+                            (self.pair_cam.zoom * 1.14f32.powi(n)).clamp(0.03, 80.);
+                        return true;
+                    }
                     return false;
                 }
                 if self.panel {
@@ -1383,6 +4368,14 @@ impl View {
                     self.step(-n as isize)
                 }
             }
+            WM_CLOSE => {
+                self.request_close();
+                return false;
+            }
+            WM_SYSCOMMAND if (msg.wParam.0 & 0xFFF0) == SC_CLOSE as usize => {
+                self.request_close();
+                return false;
+            }
             WM_PAINT => {
                 let _ = ValidateRect(self.hwnd, None);
             }
@@ -1395,10 +4388,22 @@ impl View {
         true
     }
 }
-unsafe fn serve_api_calls(server: &ApiServer, view: &mut View, renderer: &mut Renderer) -> bool {
+unsafe fn serve_api_calls(
+    server: &ApiEndpoint,
+    view: &mut View,
+    renderer: &mut Renderer,
+    headless: bool,
+) -> bool {
     let mut redraw = false;
     while let Ok(call) = server.try_recv() {
-        let (response, changed) = view.api_handle(&call.request, renderer);
+        if call
+            .cancel
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            continue;
+        }
+        let cancel = call.cancel.clone();
+        let (response, changed) = view.api_handle(&call.request, renderer, headless, cancel);
         redraw |= changed;
         let _ = call.reply.send(response);
     }
@@ -1406,6 +4411,9 @@ unsafe fn serve_api_calls(server: &ApiServer, view: &mut View, renderer: &mut Re
 }
 
 unsafe fn draw_view(renderer: &mut Renderer, view: &mut View) -> Result<()> {
+    if view.hwnd.is_invalid() || !IsWindow(view.hwnd).as_bool() {
+        return Ok(());
+    }
     let mut r = RECT::default();
     GetClientRect(view.hwnd, &mut r)?;
     if r.right <= 0 || r.bottom <= 0 {
@@ -1413,20 +4421,49 @@ unsafe fn draw_view(renderer: &mut Renderer, view: &mut View) -> Result<()> {
     }
     if view.w != r.right {
         view.w = r.right;
-        view.plan()
+        view.plan();
+        view.sync_blender_tooltip();
     }
     view.h = r.bottom;
     let item = view.lib.get(view.idx);
-    let scene = item.and_then(|s| s.as_ref().ok());
+    let skin = if view.rig_mode && !view.pair {
+        match &view.rig_state {
+            RigState::Ready {
+                skin: Some(skin), ..
+            } => Some(skin),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let scene = if view.pair {
+        match &view.pair_state {
+            PairState::Ready(ready) => Some(match view.pair_side {
+                PairSide::Source => &ready.source,
+                PairSide::Candidate => &ready.candidate,
+            }),
+            _ => None,
+        }
+    } else {
+        item.and_then(|s| s.as_ref().ok())
+    };
+    let cam = if view.pair { view.pair_cam } else { view.cam };
+    let lines = if view.rig_mode && !view.pair {
+        view.rig_lines.as_ref()
+    } else {
+        None
+    };
     renderer.draw(
         (view.w as _, view.h as _),
         scene,
-        view.cam,
+        skin,
+        cam,
         view.textures,
         view.edges,
+        lines,
         |dc| view.paint(dc),
     )?;
-    if item.is_some() {
+    if !view.pair && item.is_some() {
         if let Some((start, hit)) = view.pending.take() {
             if view.trace {
                 eprintln!(
@@ -1435,7 +4472,7 @@ unsafe fn draw_view(renderer: &mut Renderer, view: &mut View) -> Result<()> {
                     view.idx,
                     hit,
                     start.elapsed().as_secs_f64() * 1000.,
-                    scene.is_some(),
+                    scene.is_some() || skin.is_some(),
                     view.lib.bytes
                 )
             }
@@ -1449,10 +4486,14 @@ pub unsafe fn run(
     path: Option<PathBuf>,
     api_port: Option<u16>,
     headless: bool,
+    stdio: bool,
 ) -> Result<()> {
     let epoch = Instant::now();
     let mut renderer = Renderer::new(hwnd)?;
     let saved = settings::get();
+    let (pair_tx, pair_rx) = mpsc::channel();
+    let (compare_tx, compare_rx) = mpsc::channel();
+    let (rig_tx, rig_rx) = mpsc::channel();
     let mut view = View {
         hwnd,
         lib: Library::new(&renderer.device, hwnd),
@@ -1478,8 +4519,43 @@ pub unsafe fn run(
         epoch,
         pending: None,
         notice: None,
+        paste: None,
+        close_pending: false,
         font: CreateFontW(-17, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")),
         lang: Lang::current(),
+        pair: false,
+        pair_cam: Camera::default(),
+        pair_side: PairSide::Source,
+        pair_source: None,
+        pair_candidate: None,
+        pair_state: PairState::Empty,
+        pair_compare: None,
+        pair_gen: 0,
+        pair_running: None,
+        pair_pending: None,
+        pair_tx,
+        pair_rx,
+        pair_compare_gen: 0,
+        compare_tx,
+        compare_rx,
+        pair_report: None,
+        rig_mode: false,
+        rig_gen: 0,
+        rig_token: None,
+        rig_tx,
+        rig_rx,
+        rig_state: RigState::Off,
+        rig_lines: None,
+        rig_points: Vec::new(),
+        rig_skin_buffers: graphics::SkinUpdateBuffers::default(),
+        rig_last_tick: None,
+        rig_scrubbing: false,
+        rig_message: None,
+        blender_tip: blender::Tooltip::new(
+            hwnd,
+            Lang::current().open_in_blender(),
+            blender_rect(),
+        ),
     };
     if !headless {
         view.toggle();
@@ -1503,17 +4579,24 @@ pub unsafe fn run(
     if let Some(path) = path {
         view.folder(path);
     }
-    let api_server = match api_port {
-        Some(port) => {
-            Some(ApiServer::start(hwnd, port).map_err(|error| Error::new(E_FAIL, error))?)
-        }
-        None => None,
+    let api_server = if stdio {
+        Some(ApiEndpoint::start_stdio(hwnd).map_err(|error| Error::new(E_FAIL, error))?)
+    } else if let Some(port) = api_port {
+        Some(ApiEndpoint::start_http(hwnd, port).map_err(|error| Error::new(E_FAIL, error))?)
+    } else {
+        None
     };
     let mut msg = MSG::default();
     loop {
+        if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+            break;
+        }
         let mut api_redraw = false;
         if let Some(server) = &api_server {
-            api_redraw = serve_api_calls(server, &mut view, &mut renderer);
+            api_redraw = serve_api_calls(server, &mut view, &mut renderer, headless);
+            if server.stop_requested() {
+                break;
+            }
         }
         if api_redraw && !headless {
             draw_view(&mut renderer, &mut view)?;
@@ -1525,8 +4608,11 @@ pub unsafe fn run(
         if msg.message == api::WAKE {
             continue;
         }
-        if !view.event(&msg) {
+        if !view.event(&msg, &renderer) {
             continue;
+        }
+        if hwnd.is_invalid() || !IsWindow(hwnd).as_bool() {
+            break;
         }
         // Apply every step but skip obsolete draws when key repeat outruns Present.
         if view.pending.is_some() {
@@ -1542,6 +4628,767 @@ pub unsafe fn run(
             draw_view(&mut renderer, &mut view)?;
         }
     }
+    view.cancel_rig_mode();
+    view.cancel_pair_token();
+    view.cancel_pair_compare();
+    if let Some(job) = view.paste.take() {
+        // Wait for the one-shot worker before exit; OS forced termination can still interrupt it.
+        let _ = job.rx.recv();
+    }
     let _ = DeleteObject(view.font);
     Ok(())
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use super::*;
+
+    fn tile(x: u32, y: u32, width: u32, height: u32) -> PixelRect {
+        PixelRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn overlaps(a: RECT, b: RECT) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn pair_layout_keeps_buttons_inside_window_and_apart() {
+        for width in [200, 240, 320, 480, 759, 760, 800, 1000, 1440] {
+            let l = pair_layout(width);
+            let buttons = [
+                l.back,
+                l.source,
+                l.candidate,
+                l.compare,
+                l.flip,
+                l.jump,
+                l.report,
+            ];
+            for (i, r) in buttons.iter().enumerate() {
+                assert!(r.left >= 0 && r.right <= width, "width {width} rect {r:?}");
+                assert!(
+                    r.top >= 0 && r.bottom <= l.bar_h,
+                    "width {width} rect {r:?}"
+                );
+                assert!(r.right > r.left && r.bottom > r.top);
+                for other in buttons.iter().skip(i + 1) {
+                    assert!(
+                        !overlaps(*r, *other),
+                        "width {width} overlaps {r:?} and {other:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compare_viewport_caps_long_side_preserves_aspect_and_limits() {
+        let limits = CompareLimits::default();
+        assert_eq!(compare_viewport(1200, 600, &limits).unwrap(), (768, 384));
+        assert_eq!(compare_viewport(600, 1200, &limits).unwrap(), (384, 768));
+        assert_eq!(compare_viewport(500, 400, &limits).unwrap(), (500, 400));
+        assert_eq!(compare_viewport(1000, 700, &limits).unwrap(), (768, 538));
+        assert_eq!(compare_viewport(0, 700, &limits).unwrap(), (0, 700));
+        assert!(
+            compare::validate_view_request((768, 384), &CompareOptions::default(), &limits).is_ok()
+        );
+        let tiny = CompareLimits {
+            max_viewport_side: 512,
+            max_viewport_pixels: 100_000,
+            ..CompareLimits::default()
+        };
+        let (w, h) = compare_viewport(1200, 600, &tiny).unwrap();
+        assert!(w > 0 && h > 0 && w <= 512 && h <= 512);
+        assert!((w as usize) * (h as usize) <= 100_000);
+        let aspect = w as f32 / h as f32;
+        assert!((aspect - 2.0).abs() < 0.05, "{w}x{h}");
+        assert!(compare::validate_view_request((w, h), &CompareOptions::default(), &tiny).is_ok());
+    }
+
+    #[test]
+    fn compare_viewport_skewed_aspect_never_exceeds_tiny_pixel_limit() {
+        let limits = CompareLimits {
+            max_viewport_pixels: 100,
+            ..CompareLimits::default()
+        };
+        let (w, h) = compare_viewport(4000, 1, &limits).unwrap();
+        assert_eq!((w, h), (100, 1));
+        assert!(w as usize * h as usize <= limits.max_viewport_pixels);
+        assert!(
+            compare::validate_view_request((w, h), &CompareOptions::default(), &limits).is_ok()
+        );
+        let (w, h) = compare_viewport(1, 4000, &limits).unwrap();
+        assert_eq!((w, h), (1, 100));
+        let one = CompareLimits {
+            max_viewport_pixels: 1,
+            ..CompareLimits::default()
+        };
+        assert_eq!(compare_viewport(4000, 1, &one).unwrap(), (1, 1));
+        let invalid = CompareLimits {
+            max_viewport_pixels: 0,
+            ..CompareLimits::default()
+        };
+        assert!(compare_viewport(4000, 1, &invalid).is_err());
+    }
+
+    #[test]
+    fn modal_repost_covers_every_worker_wakeup_once() {
+        let messages = modal_repost_messages();
+        assert_eq!(
+            messages,
+            [
+                DONE,
+                PAIR_DONE,
+                PAIR_STEP,
+                PAIR_COMPARE_DONE,
+                PASTE_DONE,
+                RIG_DONE,
+                api::WAKE
+            ]
+        );
+        let mut unique = messages.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), messages.len());
+    }
+
+    #[test]
+    fn modal_repost_helpers_cover_every_modal_dialog() {
+        let source = include_str!("ui.rs");
+        let source = source.split("#[cfg(test)]").next().unwrap_or(source);
+        // Every modal MessageBoxW in production code must be followed by a
+        // repost_modal call before the function returns.
+        let mut calls = 0usize;
+        let mut rest = source;
+        while let Some(pos) = rest.find("MessageBoxW(") {
+            calls += 1;
+            let tail = &rest[pos..];
+            let window = &tail[..tail.len().min(700)];
+            assert!(
+                window.contains("repost_modal("),
+                "MessageBoxW modal path without repost_modal near offset {calls}"
+            );
+            rest = &tail[10..];
+        }
+        assert!(calls >= 4);
+        for name in [
+            "GetOpenFileNameW",
+            "GetSaveFileNameW",
+            "rename_ui::open",
+            "shell::properties",
+            "settings_ui::open",
+        ] {
+            assert!(source.contains(name), "missing modal path {name}");
+        }
+        let choose = source.find("GetOpenFileNameW").expect("choose_file modal");
+        let choose_tail = &source[choose..source.len().min(choose + 900)];
+        assert!(choose_tail.contains("repost_modal("));
+        let rename = source.find("rename_ui::open").expect("rename modal");
+        let rename_tail = &source[rename..source.len().min(rename + 900)];
+        assert!(rename_tail.contains("repost_modal("));
+    }
+
+    #[test]
+    fn rig_frame_path_reuses_pose_buffers_and_cached_overlay_text() {
+        let source = include_str!("ui.rs");
+        let prod = source.split("#[cfg(test)]").next().unwrap_or(source);
+        let prod = prod.replace("\r\n", "\n");
+        let prod = prod.as_str();
+        assert!(
+            !prod.contains("rig.pose("),
+            "per-frame Rig::pose must not be used"
+        );
+        assert!(prod.contains("rig.pose_into("));
+        assert!(prod.contains("rest_pose_into("));
+        let start = prod.find("unsafe fn paint_rig").expect("paint_rig");
+        let tail = &prod[start..];
+        let end = tail.find("unsafe fn folder").unwrap_or(tail.len());
+        let paint = &tail[..end];
+        assert!(!paint.contains("rig_title"));
+        assert!(!paint.contains("rig_clip("));
+        assert!(!paint.contains("rig_clip_prefix"));
+        assert!(prod.contains("text_cached("));
+        assert!(prod.contains("Utf16Text::<192>::new()"));
+        assert!(prod.contains("if playback.playing {"));
+        let start = prod.find("unsafe fn draw_view").expect("draw_view");
+        let tail = &prod[start..];
+        let end = tail.find("pub unsafe fn run").unwrap_or(tail.len());
+        let draw = &tail[..end];
+        assert!(
+            !draw.contains("else if skin.is_some()"),
+            "static scene must stay available for mixed unskinned parts"
+        );
+        assert!(draw.contains("renderer.draw("));
+        assert!(draw.contains("scene,\n        skin,"));
+    }
+
+    #[test]
+    fn jump_camera_centers_worst_tile_and_overlay_round_trips() {
+        let compare_cam = Camera {
+            yaw: 0.5,
+            pitch: 0.2,
+            zoom: 1.3,
+            x: 0.1,
+            y: -0.2,
+        };
+        let compare_view = (1000, 700);
+        let region = tile(640, 96, 32, 32);
+        let now_view = (1000, 700);
+        let jumped = jump_camera(compare_cam, compare_view, now_view, region);
+        assert!(jumped.zoom > compare_cam.zoom);
+        assert_eq!(jumped.yaw, compare_cam.yaw);
+        assert_eq!(jumped.pitch, compare_cam.pitch);
+        let (l, t, r, b) =
+            tile_overlay_rect(region, compare_view, compare_cam, now_view, jumped).unwrap();
+        let cx = (l + r) * 0.5;
+        let cy = (t + b) * 0.5;
+        assert!((cx - now_view.0 as f32 * 0.5).abs() < 0.01);
+        assert!((cy - now_view.1 as f32 * 0.5).abs() < 0.01);
+        assert!(r - l > 32.0 && b - t > 32.0);
+    }
+
+    #[test]
+    fn jump_camera_centers_after_resize_pan_and_corner_tiles() {
+        let compare_cam = Camera {
+            yaw: 0.46,
+            pitch: 0.29,
+            zoom: 1.25,
+            x: 1.5,
+            y: -1.2,
+        };
+        let compare_view = (1200, 600);
+        let now_view = (900, 1100);
+        let corners = [
+            tile(0, 0, 32, 32),
+            tile(compare_view.0 - 32, 0, 32, 32),
+            tile(0, compare_view.1 - 32, 32, 32),
+            tile(compare_view.0 - 32, compare_view.1 - 32, 32, 32),
+            tile(584, 284, 32, 32),
+        ];
+        for region in corners {
+            let jumped = jump_camera(compare_cam, compare_view, now_view, region);
+            assert!(jumped.x.is_finite() && jumped.y.is_finite());
+            assert!(jumped.zoom > compare_cam.zoom);
+            let (l, t, r, b) =
+                tile_overlay_rect(region, compare_view, compare_cam, now_view, jumped).unwrap();
+            let cx = (l + r) * 0.5;
+            let cy = (t + b) * 0.5;
+            assert!(
+                (cx - now_view.0 as f32 * 0.5).abs() < 0.05,
+                "tile {region:?} cx {cx}"
+            );
+            assert!(
+                (cy - now_view.1 as f32 * 0.5).abs() < 0.05,
+                "tile {region:?} cy {cy}"
+            );
+        }
+        let limits = CompareLimits::default();
+        let reduced = compare_viewport(compare_view.0, compare_view.1, &limits).unwrap();
+        assert_eq!(reduced, (768, 384));
+        let region = tile(reduced.0 - 32, 0, 32, 32);
+        let jumped = jump_camera(compare_cam, reduced, now_view, region);
+        let (l, t, r, b) =
+            tile_overlay_rect(region, reduced, compare_cam, now_view, jumped).unwrap();
+        assert!(((l + r) * 0.5 - now_view.0 as f32 * 0.5).abs() < 0.05);
+        assert!(((t + b) * 0.5 - now_view.1 as f32 * 0.5).abs() < 0.05);
+    }
+
+    #[test]
+    fn jump_camera_rejects_invalid_camera() {
+        let region = tile(0, 0, 32, 32);
+        let zero_zoom = Camera {
+            zoom: 0.0,
+            ..Camera::default()
+        };
+        assert_eq!(
+            jump_camera(zero_zoom, (800, 600), (800, 600), region),
+            zero_zoom
+        );
+        let nan_x = Camera {
+            x: f32::NAN,
+            ..Camera::default()
+        };
+        assert!(jump_camera(nan_x, (800, 600), (800, 600), region)
+            .x
+            .is_nan());
+    }
+
+    #[test]
+    fn overlay_follows_pan_zoom_and_hides_on_rotation() {
+        let cam = Camera::default();
+        let region = tile(0, 0, 32, 32);
+        let view = (800, 600);
+        let (l0, t0, r0, b0) = tile_overlay_rect(region, view, cam, view, cam).unwrap();
+        assert!((l0 - 0.0).abs() < 1e-3 && (t0 - 0.0).abs() < 1e-3);
+        assert!((r0 - 32.0).abs() < 1e-3 && (b0 - 32.0).abs() < 1e-3);
+        let zoomed = Camera { zoom: 2.0, ..cam };
+        let (l1, t1, r1, b1) = tile_overlay_rect(region, view, cam, view, zoomed).unwrap();
+        assert!(r1 - l1 > r0 - l0 && b1 - t1 > b0 - t0);
+        let resized = (1200, 600);
+        assert!(tile_overlay_rect(region, view, cam, resized, cam).is_some());
+        let rotated = Camera {
+            yaw: cam.yaw + 0.1,
+            ..cam
+        };
+        assert!(tile_overlay_rect(region, view, cam, view, rotated).is_none());
+    }
+
+    #[test]
+    fn pair_side_toggles_both_ways() {
+        assert_eq!(PairSide::Source.toggled(), PairSide::Candidate);
+        assert_eq!(PairSide::Candidate.toggled(), PairSide::Source);
+    }
+
+    #[test]
+    fn compare_error_detail_never_hides_partial_reason() {
+        let err = CompareError::Incomplete {
+            reason: compare::IncompleteReason::MissingRender,
+            detail: Some("missing".into()),
+        };
+        assert_eq!(compare_error_detail(&err), "missing");
+        assert_eq!(compare_error_detail(&CompareError::Cancelled), "");
+        assert_eq!(
+            compare_error_detail(&CompareError::RenderFailed("gpu".into())),
+            "gpu"
+        );
+    }
+
+    #[test]
+    fn report_panel_layout_bounds_rows_and_controls() {
+        for width in [200, 320, 480, 759, 760, 1000, 1440] {
+            let height = 700;
+            for total in [0usize, 1, 5, 100] {
+                for selected in [0, total.saturating_sub(1)] {
+                    let p = report_panel_layout(width, height, total, selected).unwrap();
+                    assert!(p.panel.left >= 0 && p.panel.right <= width);
+                    assert!(p.panel.top >= pair_layout(width).bar_h);
+                    assert!(p.panel.bottom <= height - PAIR_INFO_H);
+                    assert_eq!(p.row_count, total.min(REPORT_VISIBLE_ROWS));
+                    if total > 0 {
+                        assert!(selected >= p.row_start && selected < p.row_start + p.row_count);
+                    }
+                    let mut all = vec![p.close, p.prev, p.next, p.journal, p.accept, p.reject];
+                    all.extend((0..p.row_count).map(|slot| p.rows[slot]));
+                    for (i, r) in all.iter().enumerate() {
+                        assert!(r.left >= p.panel.left && r.right <= p.panel.right);
+                        assert!(r.top >= p.panel.top && r.bottom <= p.panel.bottom);
+                        assert!(r.right > r.left && r.bottom > r.top);
+                        for other in all.iter().skip(i + 1) {
+                            assert!(!overlaps(*r, *other), "{width}x{height} {r:?} {other:?}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(report_panel_layout(140, 700, 5, 0).is_none());
+        assert!(report_panel_layout(200, 400, 5, 0).is_none());
+        assert!(report_panel_layout(1000, 200, 5, 0).is_none());
+    }
+
+    #[test]
+    fn report_camera_restores_stored_camera_and_defect() {
+        let stored = crate::report::ReportCamera {
+            yaw_deg: -144.0,
+            pitch_deg: 23.0,
+            zoom: 1.27,
+            pan_x: 0.1,
+            pan_y: -0.2,
+        };
+        let make = |camera, viewport, defect| ReportRow {
+            line: 1,
+            schema: 1,
+            asset: "a.glb".into(),
+            attempt: Some(1),
+            profile: None,
+            source_hash: None,
+            settings_hash: None,
+            engine_version: None,
+            status: "review".into(),
+            reasons: vec!["GEOMETRY".into()],
+            candidate: "b.glb".into(),
+            camera,
+            viewport,
+            defect,
+        };
+        let only = report_camera(&make(Some(stored), None, None), (1000, 700));
+        assert!((only.yaw - stored.yaw_deg.to_radians()).abs() < 1e-6);
+        assert_eq!(
+            (only.zoom, only.x, only.y),
+            (stored.zoom, stored.pan_x, stored.pan_y)
+        );
+        let viewport = crate::report::ReportViewport {
+            width: 768,
+            height: 432,
+        };
+        let defect = crate::report::ReportTile {
+            x: 32,
+            y: 64,
+            width: 32,
+            height: 32,
+        };
+        let restored = report_camera(
+            &make(Some(stored), Some(viewport), Some(defect)),
+            (1000, 700),
+        );
+        assert!(restored.zoom > stored.zoom && restored.zoom.is_finite());
+        let stored_cam = Camera {
+            yaw: stored.yaw_deg.to_radians(),
+            pitch: stored.pitch_deg.to_radians(),
+            zoom: stored.zoom,
+            x: stored.pan_x,
+            y: stored.pan_y,
+        };
+        let (l, t, r, b) = tile_overlay_rect(
+            tile(32, 64, 32, 32),
+            (768, 432),
+            stored_cam,
+            (1000, 700),
+            restored,
+        )
+        .unwrap();
+        assert!(((l + r) * 0.5 - 500.0).abs() < 0.05);
+        assert!(((t + b) * 0.5 - 350.0).abs() < 0.05);
+        assert_eq!(
+            report_camera(&make(None, None, None), (1000, 700)),
+            Camera::default()
+        );
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn model_label_shows_current_filename_only_in_plain_view() {
+        let path = Path::new(r"E:\модели\Кот 猫.glb");
+        assert_eq!(
+            model_label(Some(path), false, false).as_deref(),
+            Some("Кот 猫.glb")
+        );
+        assert_eq!(model_label(None, false, false), None);
+        assert_eq!(model_label(Some(path), true, false), None);
+        assert_eq!(model_label(Some(path), false, true), None);
+    }
+
+    #[test]
+    fn label_rect_stays_small_inside_top_left_without_background() {
+        let r = label_rect(1000, 700).unwrap();
+        assert_eq!((r.left, r.top), (LABEL_MARGIN, LABEL_MARGIN));
+        assert_eq!(r.right, 1000 - LABEL_MARGIN);
+        assert_eq!(r.bottom - r.top, LABEL_HEIGHT);
+        assert!(r.bottom < 700 - 27);
+        assert!(label_rect(LABEL_MARGIN * 2, 700).is_none());
+        assert!(label_rect(1000, LABEL_MARGIN * 2).is_none());
+        let tiny = label_rect(LABEL_MARGIN * 2 + 1, LABEL_MARGIN * 2 + 5).unwrap();
+        assert_eq!(
+            (tiny.right, tiny.bottom),
+            (LABEL_MARGIN + 1, LABEL_MARGIN + 5)
+        );
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    fn frame() -> u64 {
+        NOTICE_FRAME_MS as u64
+    }
+
+    #[test]
+    fn notice_timer_expires_at_real_boundary() {
+        let start = 1000u64;
+        let mut timer = NoticeTimer::new(start);
+        assert_eq!(timer.remaining_ms, NOTICE_TIME);
+        assert_eq!(
+            timer.tick(start + NOTICE_TIME as u64 - 1, false, false),
+            NoticeStep::Redraw
+        );
+        assert_eq!(timer.remaining_ms, 1);
+        assert_eq!(
+            timer.tick(start + NOTICE_TIME as u64, false, false),
+            NoticeStep::Clear
+        );
+        assert_eq!(timer.remaining_ms, 0);
+
+        let mut fresh = NoticeTimer::new(0);
+        assert_eq!(
+            fresh.tick(NOTICE_TIME as u64, false, false),
+            NoticeStep::Clear
+        );
+        let mut stalled = NoticeTimer::new(0);
+        assert_eq!(
+            stalled.tick(NOTICE_TIME as u64 * 10, false, false),
+            NoticeStep::Clear
+        );
+        assert_eq!(stalled.remaining_ms, 0);
+    }
+
+    #[test]
+    fn notice_timer_active_frames_redraw_every_tick_and_cancel_stops_them() {
+        let mut timer = NoticeTimer::new(0);
+        let mut now = 0u64;
+        let mut redraws = 0u32;
+        let expected = (NOTICE_TIME + NOTICE_FRAME_MS - 1) / NOTICE_FRAME_MS;
+        loop {
+            now += frame();
+            match timer.tick(now, false, false) {
+                NoticeStep::Redraw => redraws += 1,
+                NoticeStep::Clear => {
+                    redraws += 1;
+                    break;
+                }
+                NoticeStep::Idle => panic!("active frame must redraw at {now}"),
+            }
+            assert!(now <= NOTICE_TIME as u64 + frame());
+        }
+        assert_eq!(redraws, expected);
+        assert!(now >= NOTICE_TIME as u64);
+        assert!(now < NOTICE_TIME as u64 + frame());
+        assert_eq!(NoticeTimer::new(0).tick(0, false, false), NoticeStep::Idle);
+
+        let cancel_after = 2u64;
+        let mut active = Some(NoticeTimer::new(0));
+        let mut control = NoticeTimer::new(0);
+        let mut active_redraws = 0u32;
+        let mut control_redraws = 0u32;
+        for step in 1..=expected as u64 {
+            if step == cancel_after + 1 {
+                let removed = active.take();
+                assert_eq!(
+                    removed.map(|timer| timer.remaining_ms),
+                    Some(NOTICE_TIME - cancel_after as u32 * NOTICE_FRAME_MS)
+                );
+            }
+            if let Some(timer) = active.as_mut() {
+                if timer.tick(step * frame(), false, false) != NoticeStep::Idle {
+                    active_redraws += 1;
+                }
+            }
+            if control.tick(step * frame(), false, false) != NoticeStep::Idle {
+                control_redraws += 1;
+            }
+        }
+        assert_eq!(active_redraws, cancel_after as u32);
+        assert_eq!(control_redraws, expected);
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn notice_timer_pause_and_resume_preserve_real_remaining() {
+        let mut timer = NoticeTimer::new(0);
+        let active = frame() * 10;
+        assert_eq!(timer.tick(active, false, false), NoticeStep::Redraw);
+        let remaining = timer.remaining_ms;
+        assert_eq!(remaining, NOTICE_TIME - active as u32);
+        assert_eq!(
+            timer.tick(active + frame(), true, false),
+            NoticeStep::Redraw
+        );
+        assert!(timer.paused);
+        let paused_remaining = remaining - NOTICE_FRAME_MS;
+        assert_eq!(timer.remaining_ms, paused_remaining);
+        assert_eq!(
+            timer.tick(active + frame() * 3, true, false),
+            NoticeStep::Idle
+        );
+        assert_eq!(timer.remaining_ms, paused_remaining);
+        assert_eq!(
+            timer.tick(active + frame() * 4, true, true),
+            NoticeStep::Redraw
+        );
+        assert_eq!(timer.remaining_ms, paused_remaining);
+        let resumed_at = active + frame() * 5;
+        assert_eq!(timer.tick(resumed_at, false, false), NoticeStep::Redraw);
+        assert!(!timer.paused);
+        assert!(!timer.button_hover);
+        assert_eq!(timer.remaining_ms, paused_remaining);
+        assert_eq!(
+            timer.tick(resumed_at + frame(), false, false),
+            NoticeStep::Redraw
+        );
+        assert_eq!(timer.remaining_ms, paused_remaining - NOTICE_FRAME_MS);
+    }
+
+    #[test]
+    fn notice_timer_delayed_hover_consumes_elapsed_active_time() {
+        let delayed = 985u64;
+        let remaining = NOTICE_TIME - delayed as u32;
+        let mut timer = NoticeTimer::new(0);
+        assert_eq!(timer.hover(delayed, true, false), NoticeStep::Redraw);
+        assert!(timer.paused);
+        assert_eq!(timer.remaining_ms, remaining);
+        assert_eq!(timer.tick(delayed + 500, true, false), NoticeStep::Idle);
+        assert_eq!(timer.remaining_ms, remaining);
+        assert_eq!(
+            timer.hover(delayed + 2000, false, false),
+            NoticeStep::Redraw
+        );
+        assert!(!timer.paused);
+        assert_eq!(timer.remaining_ms, remaining);
+        assert_eq!(
+            timer.tick(delayed + 2000 + frame(), false, false),
+            NoticeStep::Redraw
+        );
+        assert_eq!(timer.remaining_ms, remaining - NOTICE_FRAME_MS);
+
+        let mut delayed_tick = NoticeTimer::new(0);
+        assert_eq!(delayed_tick.tick(delayed, true, false), NoticeStep::Redraw);
+        assert_eq!(delayed_tick.remaining_ms, remaining);
+        assert_eq!(
+            delayed_tick.tick(delayed + frame(), true, true),
+            NoticeStep::Redraw
+        );
+        assert_eq!(delayed_tick.remaining_ms, remaining);
+
+        let mut active_hover = NoticeTimer::new(0);
+        assert_eq!(
+            active_hover.hover(frame() * 5, false, false),
+            NoticeStep::Idle
+        );
+        assert_eq!(active_hover.remaining_ms, NOTICE_TIME);
+        assert_eq!(
+            active_hover.tick(frame() * 5, false, false),
+            NoticeStep::Redraw
+        );
+        assert_eq!(
+            active_hover.remaining_ms,
+            NOTICE_TIME - (frame() * 5) as u32
+        );
+
+        let mut expired_hover = NoticeTimer::new(0);
+        assert_eq!(
+            expired_hover.hover(NOTICE_TIME as u64, true, false),
+            NoticeStep::Clear
+        );
+        assert_eq!(expired_hover.remaining_ms, 0);
+        let mut expired_tick = NoticeTimer::new(0);
+        assert_eq!(
+            expired_tick.tick(NOTICE_TIME as u64 + delayed, true, false),
+            NoticeStep::Clear
+        );
+        assert_eq!(expired_tick.remaining_ms, 0);
+    }
+
+    #[test]
+    fn notice_timer_resume_after_restore_error_keeps_remaining() {
+        let mut timer = NoticeTimer::new(0);
+        assert_eq!(timer.tick(frame(), false, false), NoticeStep::Redraw);
+        let remaining = timer.remaining_ms;
+        assert_eq!(timer.tick(frame() * 2, true, true), NoticeStep::Redraw);
+        let paused_remaining = remaining - NOTICE_FRAME_MS;
+        assert_eq!(timer.remaining_ms, paused_remaining);
+        let resume_at = frame() * 20;
+        timer.resume(resume_at);
+        assert!(!timer.paused);
+        assert!(!timer.button_hover);
+        assert_eq!(timer.remaining_ms, paused_remaining);
+        assert_eq!(timer.tick(resume_at, false, false), NoticeStep::Idle);
+        assert_eq!(
+            timer.tick(resume_at + frame(), false, false),
+            NoticeStep::Redraw
+        );
+        assert_eq!(timer.remaining_ms, paused_remaining - NOTICE_FRAME_MS);
+    }
+
+    #[test]
+    fn notice_timer_replacement_resets_progress_and_hover() {
+        let mut old = NoticeTimer::new(0);
+        assert_eq!(old.tick(frame() * 10, false, false), NoticeStep::Redraw);
+        assert_eq!(old.tick(frame() * 11, true, true), NoticeStep::Redraw);
+        let replaced_at = frame() * 12;
+        let mut replacement = NoticeTimer::new(replaced_at);
+        assert_eq!(replacement.remaining_ms, NOTICE_TIME);
+        assert!(!replacement.paused);
+        assert!(!replacement.button_hover);
+        assert_eq!(
+            replacement.tick(replaced_at + frame(), false, false),
+            NoticeStep::Redraw
+        );
+        assert_eq!(replacement.remaining_ms, NOTICE_TIME - NOTICE_FRAME_MS);
+    }
+
+    #[test]
+    fn notice_progress_width_has_no_fake_progress() {
+        let width = 400;
+        assert_eq!(notice_progress_width(width, 0), 0);
+        assert_eq!(notice_progress_width(width, NOTICE_TIME), width);
+        assert_eq!(notice_progress_width(width, NOTICE_TIME * 2), width);
+        let mid = notice_progress_width(width, NOTICE_TIME / 2);
+        assert!((199..=201).contains(&mid), "{mid}");
+        for remaining in [
+            0,
+            1,
+            NOTICE_TIME / 3,
+            NOTICE_TIME / 2,
+            NOTICE_TIME - 1,
+            NOTICE_TIME,
+        ] {
+            let px = notice_progress_width(width, remaining);
+            assert!((0..=width).contains(&px));
+        }
+        assert_eq!(notice_progress_width(-10, NOTICE_TIME), 0);
+    }
+}
+
+#[cfg(test)]
+mod blender_button_tests {
+    use super::*;
+
+    #[test]
+    fn blender_button_fits_header_without_overlapping_controls() {
+        let button = blender_rect();
+        assert_eq!((button.left, button.top), (BLENDER_X, 0));
+        assert_eq!((button.right, button.bottom), (BLENDER_X + BLENDER_W, HEADER_H));
+        assert_eq!(button.right, 350);
+        assert_eq!(DIR_TEXT_X, 358);
+        assert!(over_blender(button.left, button.top));
+        assert!(over_blender(button.right - 1, button.bottom - 1));
+        assert!(!over_blender(button.right, button.bottom));
+        assert!(blender_visible(586));
+        assert_eq!(counter_x(586), button.right + HEADER_GAP);
+        for w in [586, 800, 1000, 1920] {
+            let header = rect(0, 0, w, HEADER_H);
+            assert!(blender_visible(w), "visible at {w}");
+            assert!(blender_hit(w, button.left, button.top), "hit at {w}");
+            assert_eq!(dir_text_x(w), DIR_TEXT_X);
+            assert!(button.left >= 302, "after Pair button");
+            assert!(button.right <= DIR_TEXT_X);
+            assert!(button.right + HEADER_GAP <= counter_x(w));
+            for other in [
+                close_rect(w),
+                gear_rect(w),
+                rect(counter_x(w), 0, COUNTER_W, HEADER_H),
+                rect(8, 6, 94, 32),
+                rect(108, 6, 94, 32),
+                rect(208, 6, 94, 32),
+            ] {
+                assert!(!(button.left < other.right
+                    && other.left < button.right
+                    && button.top < other.bottom
+                    && other.top < button.bottom));
+            }
+            assert!(header.left < button.left && button.right < header.right);
+        }
+    }
+
+    #[test]
+    fn blender_button_and_tooltip_are_disabled_when_header_is_narrow() {
+        let button = blender_rect();
+        assert!(DIR_TEXT_BASE_X > 302);
+        for w in [320, 550, 585] {
+            assert!(!blender_visible(w), "hidden at {w}");
+            assert!(button.right + HEADER_GAP > counter_x(w));
+            assert!(!blender_hit(w, button.left, button.top));
+            assert!(!blender_hit(w, button.right - 1, button.bottom - 1));
+            assert_eq!(dir_text_x(w), DIR_TEXT_BASE_X);
+            assert!((counter_x(w) - 8 - dir_text_x(w)).max(0) >= 0);
+        }
+    }
 }

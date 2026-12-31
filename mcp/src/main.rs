@@ -5,6 +5,9 @@ mod http;
 #[path = "../../src/json.rs"]
 mod json;
 mod sheet;
+#[path = "../../src/api/stdio_protocol.rs"]
+mod stdio_protocol;
+mod stdio;
 mod tools;
 
 use crate::{
@@ -30,11 +33,18 @@ const DEFAULT_STARTUP_TIMEOUT: f64 = 20.0;
 const DEFAULT_IDLE_SECONDS: u64 = 60;
 const SERVER_NAME: &str = "stonemesh-viewer";
 const DEFAULT_PROTOCOL: &str = "2025-03-26";
-const API_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportKind {
+    Http,
+    Stdio,
+}
 
 pub struct Config {
     pub port: u16,
     pub port_fixed: bool,
+    pub transport: TransportKind,
     pub exe: Option<PathBuf>,
     pub auto_launch: bool,
     pub show: bool,
@@ -48,12 +58,14 @@ pub struct Viewer {
     pub max_side: u32,
     port: u16,
     port_fixed: bool,
+    transport: TransportKind,
     exe: Option<PathBuf>,
     auto_launch: bool,
     show: bool,
     startup_timeout: Duration,
     idle_timeout: Option<Duration>,
     child: Option<Child>,
+    stdio: Option<stdio::StdioClient>,
     last_activity: Instant,
     debug: bool,
 }
@@ -64,12 +76,14 @@ impl Viewer {
             max_side: config.max_side,
             port: config.port,
             port_fixed: config.port_fixed,
+            transport: config.transport,
             exe: config.exe,
             auto_launch: config.auto_launch,
             show: config.show,
             startup_timeout: config.startup_timeout,
             idle_timeout: config.idle_timeout,
             child: None,
+            stdio: None,
             last_activity: Instant::now(),
             debug: config.debug,
         }
@@ -82,6 +96,23 @@ impl Viewer {
     }
 
     fn probe(&self) -> Probe {
+        if self.transport == TransportKind::Stdio {
+            let Some(client) = &self.stdio else {
+                return Probe::Closed;
+            };
+            return match client.request_raw(
+                "GET",
+                "/v1/health",
+                None,
+                Duration::from_millis(1500),
+            ) {
+                Ok(response) => match http::own_health(&response) {
+                    Some(value) => Probe::Ours(value),
+                    None => Probe::Foreign,
+                },
+                Err(_) => Probe::Closed,
+            };
+        }
         http::health(self.port, Duration::from_millis(1500))
     }
 
@@ -157,37 +188,51 @@ impl Viewer {
 
     // Returns Some(message) when the owned viewer process has exited.
     fn check_child(&mut self) -> Option<String> {
-        let exited = {
+        let code = {
             let child = self.child.as_mut()?;
             match child.try_wait() {
-                Ok(Some(status)) => {
-                    let stderr = Self::read_stderr(child.stderr.take());
-                    let code = status
+                Ok(Some(status)) => Some(
+                    status
                         .code()
                         .map(|code| code.to_string())
-                        .unwrap_or_else(|| "?".into());
-                    let suffix = if stderr.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {stderr}")
-                    };
-                    Some(format!("StoneMesh Viewer exited with code {code}{suffix}"))
-                }
+                        .unwrap_or_else(|| "?".into()),
+                ),
                 _ => None,
             }
+        }?;
+        let stderr = if let Some(client) = &self.stdio {
+            client.finish_stderr()
+        } else {
+            Self::read_stderr(self.child.as_mut().and_then(|child| child.stderr.take()))
         };
-        if exited.is_some() {
-            self.child = None;
-            if let Some(message) = &exited {
-                self.debug(message);
-            }
-        }
-        exited
+        self.child = None;
+        self.stdio = None;
+        let suffix = if stderr.is_empty() {
+            String::new()
+        } else {
+            format!(": {stderr}")
+        };
+        let message = format!("StoneMesh Viewer exited with code {code}{suffix}");
+        self.debug(&message);
+        Some(message)
     }
 
     fn stop_child(&mut self) -> Option<u32> {
         let mut child = self.child.take()?;
+        // Close our pipes first so a stdio viewer sees EOF; then kill only
+        // this owned child if it has not exited promptly.
+        let stdio = self.stdio.is_some();
+        self.stdio = None;
         let pid = child.id();
+        if stdio {
+            for _ in 0..30 {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
         if child.try_wait().ok().flatten().is_none() {
             let _ = child.kill();
         }
@@ -221,6 +266,9 @@ impl Viewer {
     }
 
     pub fn ensure_started(&mut self) -> Result<Json, ToolError> {
+        if self.transport == TransportKind::Stdio {
+            return self.ensure_started_stdio();
+        }
         if self.child.is_some() {
             if let Some(message) = self.check_child() {
                 self.debug(&message);
@@ -280,7 +328,141 @@ impl Viewer {
         self.launch()
     }
 
+    fn ensure_started_stdio(&mut self) -> Result<Json, ToolError> {
+        if self.child.is_some() {
+            if let Some(message) = self.check_child() {
+                self.debug(&message);
+            }
+        }
+        if self.child.is_some() {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                if let Probe::Ours(health) = self.probe() {
+                    self.touch();
+                    return Ok(health);
+                }
+                if let Some(message) = self.check_child() {
+                    self.debug(&message);
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(ToolError(
+                        "StoneMesh Viewer process is running but its stdio transport is not answering. \
+                         Call close_viewer and retry."
+                            .into(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if !self.auto_launch {
+            return Err(ToolError(
+                "StoneMesh Viewer stdio transport is not running. Remove --no-launch or attach over HTTP."
+                    .into(),
+            ));
+        }
+        self.launch()
+    }
+
     fn launch(&mut self) -> Result<Json, ToolError> {
+        if self.transport == TransportKind::Stdio {
+            self.launch_stdio()
+        } else {
+            self.launch_http()
+        }
+    }
+
+    fn launch_stdio(&mut self) -> Result<Json, ToolError> {
+        let exe = self.find_exe()?;
+        let mut command = Command::new(&exe);
+        command.arg("--stdio");
+        if !self.show {
+            command.arg("--headless");
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
+        self.debug(&format!(
+            "launching {} --stdio{}",
+            exe.display(),
+            if self.show { "" } else { " --headless" }
+        ));
+        let mut child = command.spawn().map_err(|error| {
+            ToolError(format!(
+                "Could not start StoneMesh Viewer ({}): {error}",
+                exe.display()
+            ))
+        })?;
+        let (Some(stdin), Some(stdout), Some(stderr)) = (
+            child.stdin.take(),
+            child.stdout.take(),
+            child.stderr.take(),
+        ) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(ToolError(
+                "Could not capture stdio pipes for StoneMesh Viewer".into(),
+            ));
+        };
+        let client = match stdio::StdioClient::spawn(stdin, stdout, stderr) {
+            Ok(client) => client,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(ToolError(format!(
+                    "Could not start stdio transport for StoneMesh Viewer: {error}"
+                )));
+            }
+        };
+        match client.request_raw("GET", "/v1/health", None, self.startup_timeout) {
+            Ok(response) => match http::own_health(&response) {
+                Some(health) => {
+                    self.child = Some(child);
+                    self.stdio = Some(client);
+                    self.touch();
+                    self.debug("viewer started");
+                    Ok(health)
+                }
+                None => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let stderr = client.finish_stderr();
+                    let suffix = if stderr.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {stderr}")
+                    };
+                    Err(ToolError(format!(
+                        "StoneMesh Viewer did not answer /v1/health on stdio during startup (status {}){suffix}.",
+                        response.status
+                    )))
+                }
+            },
+            Err(failure) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let stderr = client.finish_stderr();
+                let suffix = if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!("; viewer stderr: {stderr}")
+                };
+                Err(ToolError(format!(
+                    "StoneMesh Viewer stdio startup failed: {}{suffix}",
+                    self.failure(failure)
+                )))
+            }
+        }
+    }
+
+    fn launch_http(&mut self) -> Result<Json, ToolError> {
         let exe = self.find_exe()?;
         let mut command = Command::new(&exe);
         command
@@ -356,11 +538,20 @@ impl Viewer {
 
     fn failure(&self, failure: Failure) -> ToolError {
         match failure {
-            Failure::Unavailable(reason) => ToolError(format!(
-                "StoneMesh Viewer API at http://127.0.0.1:{} is not responding: {reason}. \
-                 Call viewer_status or open_model to restart it.",
-                self.port
-            )),
+            Failure::Unavailable(reason) => {
+                if self.transport == TransportKind::Stdio {
+                    ToolError(format!(
+                        "StoneMesh Viewer stdio transport is not responding: {reason}. \
+                         Call viewer_status or open_model to restart it."
+                    ))
+                } else {
+                    ToolError(format!(
+                        "StoneMesh Viewer API at http://127.0.0.1:{} is not responding: {reason}. \
+                         Call viewer_status or open_model to restart it.",
+                        self.port
+                    ))
+                }
+            }
             Failure::Api {
                 status,
                 code,
@@ -371,24 +562,37 @@ impl Viewer {
             Failure::Protocol(message) => {
                 ToolError(format!("StoneMesh Viewer API protocol error: {message}"))
             }
+            Failure::Timeout(reason) => {
+                if self.transport == TransportKind::Stdio {
+                    ToolError(format!("StoneMesh Viewer stdio request timed out: {reason}"))
+                } else {
+                    ToolError(format!(
+                        "StoneMesh Viewer API at http://127.0.0.1:{} timed out: {reason}",
+                        self.port
+                    ))
+                }
+            }
         }
     }
 
-    pub fn api_json(
+    fn transport_request_raw(
         &self,
         method: &str,
         path: &str,
-        body: Option<&Json>,
-    ) -> Result<Json, ToolError> {
-        let body_text = body.map(Json::stringify);
-        let response = http::request(
-            self.port,
-            method,
-            path,
-            body_text.as_deref().map(str::as_bytes),
-            API_TIMEOUT,
-        )
-        .map_err(|failure| self.failure(failure))?;
+        body: Option<&[u8]>,
+        timeout: Duration,
+    ) -> Result<http::Response, Failure> {
+        if self.transport == TransportKind::Stdio {
+            self.stdio
+                .as_ref()
+                .ok_or_else(|| Failure::Unavailable("stdio transport is not started".into()))?
+                .request_raw(method, path, body, timeout)
+        } else {
+            http::request_raw(self.port, method, path, body, timeout)
+        }
+    }
+
+    fn decode_json_response(response: http::Response) -> Result<Json, ToolError> {
         if !response.content_type.to_ascii_lowercase().contains("json") {
             return Err(ToolError(format!(
                 "StoneMesh Viewer API returned unexpected content type: {}",
@@ -410,20 +614,60 @@ impl Viewer {
         Ok(value)
     }
 
+    pub fn api_json(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Json>,
+    ) -> Result<Json, ToolError> {
+        let body_text = body.map(Json::stringify);
+        let response = self
+            .transport_request_raw(
+                method,
+                path,
+                body_text.as_deref().map(str::as_bytes),
+                API_TIMEOUT,
+            )
+            .and_then(http::check_response)
+            .map_err(|failure| self.failure(failure))?;
+        Self::decode_json_response(response)
+    }
+
+    pub fn api_json_status(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Json>,
+        timeout: Duration,
+    ) -> Result<(u16, Json), ToolError> {
+        let body_text = body.map(Json::stringify);
+        let response = self
+            .transport_request_raw(
+                method,
+                path,
+                body_text.as_deref().map(str::as_bytes),
+                timeout,
+            )
+            .map_err(|failure| self.failure(failure))?;
+        let status = response.status;
+        Ok((status, Self::decode_json_response(response)?))
+    }
+
     pub fn get_info(&self) -> Result<Json, ToolError> {
         self.api_json("GET", "/v1/info", None)
     }
 
     pub fn api_png(&self, body: &Json) -> Result<Vec<u8>, ToolError> {
         let text = body.stringify();
-        let response = http::request(
-            self.port,
-            "POST",
-            "/v1/screenshot",
-            Some(text.as_bytes()),
-            API_TIMEOUT,
-        )
-        .map_err(|failure| self.failure(failure))?;
+        let response = self
+            .transport_request_raw(
+                "POST",
+                "/v1/screenshot",
+                Some(text.as_bytes()),
+                API_TIMEOUT,
+            )
+            .and_then(http::check_response)
+            .map_err(|failure| self.failure(failure))?;
         if !response
             .content_type
             .to_ascii_lowercase()
@@ -464,6 +708,12 @@ impl Viewer {
                     ("pid".into(), Json::Num(pid as f64)),
                 ]));
             }
+        }
+        if self.transport == TransportKind::Stdio {
+            return Ok(Json::Obj(vec![
+                ("closed".into(), Json::Bool(false)),
+                ("reason".into(), Json::Str("viewer is not running".into())),
+            ]));
         }
         match self.probe() {
             Probe::Ours(_) => Ok(Json::Obj(vec![
@@ -742,6 +992,16 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_transport(value: &str) -> Result<TransportKind, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "http" => Ok(TransportKind::Http),
+        "stdio" => Ok(TransportKind::Stdio),
+        other => Err(format!(
+            "unsupported transport {other:?}; expected http or stdio"
+        )),
+    }
+}
+
 fn help_text() -> String {
     format!(
         "stonemesh-mcp {}\n\n\
@@ -749,9 +1009,10 @@ Stdio MCP server for StoneMesh Viewer.\n\n\
 USAGE:\n  StoneMeshMcp.exe [OPTIONS]\n\n\
 OPTIONS:\n\
   --exe PATH                 Path to StoneMeshViewer.exe (default: $STONEMESH_EXE or auto-detect)\n\
-  --port PORT                Viewer API port (default: $STONEMESH_API_PORT or {DEFAULT_PORT})\n\
-  --api-url URL              Attach to an existing local API, http://127.0.0.1:PORT\n\
-  --no-launch                Never start the viewer; only attach to a running API\n\
+  --transport http|stdio     Viewer transport (default: $STONEMESH_TRANSPORT or http)\n\
+  --port PORT                Viewer API port, HTTP transport only (default: $STONEMESH_API_PORT or {DEFAULT_PORT})\n\
+  --api-url URL              Attach to an existing local API, HTTP transport only, http://127.0.0.1:PORT\n\
+  --no-launch                Never start the viewer; HTTP transport only\n\
   --show                     Show the viewer window when auto-launching\n\
   --startup-timeout SEC      Seconds to wait for the API (default: 20)\n\
   --max-side PX              Maximum screenshot side in pixels (default: 2048)\n\
@@ -760,8 +1021,9 @@ OPTIONS:\n\
   --help                     Print this help\n\n\
 ENVIRONMENT:\n\
   STONEMESH_EXE              Path to StoneMeshViewer.exe\n\
-  STONEMESH_API_PORT         Default viewer API port\n\
-  STONEMESH_API_URL          Existing local API URL\n\
+  STONEMESH_TRANSPORT        http (default) or stdio direct child transport\n\
+  STONEMESH_API_PORT         Default viewer API port (HTTP only; ignored with stdio)\n\
+  STONEMESH_API_URL          Existing local API URL (HTTP)\n\
   STONEMESH_VISIBLE          1 to show the viewer window on auto-launch\n\
   STONEMESH_MCP_MAX_SIDE     Maximum screenshot side in pixels (16-4096)\n\
   STONEMESH_IDLE_TIMEOUT     Seconds before stopping an idle viewer (0 disables)\n\
@@ -812,6 +1074,10 @@ fn parse_config(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, Stri
     let mut args = expanded.into_iter();
     let mut port: Option<u16> = None;
     let mut api_url: Option<String> = None;
+    let mut transport = match env::var("STONEMESH_TRANSPORT") {
+        Ok(raw) if !raw.trim().is_empty() => parse_transport(&raw)?,
+        _ => TransportKind::Http,
+    };
     let mut exe: Option<PathBuf> = env::var("STONEMESH_EXE")
         .ok()
         .map(|value| value.trim().trim_matches('"').to_owned())
@@ -822,18 +1088,11 @@ fn parse_config(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, Stri
     let mut startup_timeout: Option<f64> = None;
     let mut max_side: Option<u32> = None;
     let mut idle_seconds: Option<u64> = None;
-    let mut env_port: Option<u16> = None;
+    let mut env_port_raw: Option<String> = None;
     if let Ok(raw) = env::var("STONEMESH_API_PORT") {
         let raw = raw.trim();
         if !raw.is_empty() {
-            env_port = Some(
-                raw.parse::<u16>()
-                    .ok()
-                    .filter(|port| *port != 0)
-                    .ok_or_else(|| {
-                        format!("STONEMESH_API_PORT must be from 1 to 65535, got {raw:?}")
-                    })?,
-            );
+            env_port_raw = Some(raw.to_owned());
         }
     }
     let env_url = env::var("STONEMESH_API_URL")
@@ -877,6 +1136,7 @@ fn parse_config(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, Stri
                     config: Config {
                         port: DEFAULT_PORT,
                         port_fixed: false,
+                        transport,
                         exe,
                         auto_launch,
                         show,
@@ -893,6 +1153,7 @@ fn parse_config(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, Stri
                     config: Config {
                         port: DEFAULT_PORT,
                         port_fixed: false,
+                        transport,
                         exe,
                         auto_launch,
                         show,
@@ -905,6 +1166,9 @@ fn parse_config(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, Stri
                 })
             }
             "--exe" => exe = Some(PathBuf::from(next(&mut args, "--exe")?)),
+            "--transport" => {
+                transport = parse_transport(&next(&mut args, "--transport")?)?;
+            }
             "--port" => {
                 let value = next(&mut args, "--port")?;
                 port = Some(
@@ -945,6 +1209,30 @@ fn parse_config(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, Stri
             other => return Err(format!("unknown option: {other}")),
         }
     }
+    if transport == TransportKind::Stdio {
+        if port.is_some() || api_url.is_some() {
+            return Err("--port and --api-url cannot be combined with --transport stdio".into());
+        }
+        if !auto_launch {
+            return Err("--no-launch cannot be combined with --transport stdio".into());
+        }
+    }
+    // STONEMESH_API_PORT has no effect in stdio mode, even if stale or invalid.
+    let env_port = if transport == TransportKind::Http {
+        match env_port_raw {
+            Some(raw) => Some(
+                raw.parse::<u16>()
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| {
+                        format!("STONEMESH_API_PORT must be from 1 to 65535, got {raw:?}")
+                    })?,
+            ),
+            None => None,
+        }
+    } else {
+        None
+    };
     let chosen_url = api_url.or(env_url);
     let explicit_port = port.or(env_port);
     let port_fixed = chosen_url.is_some() || explicit_port.is_some();
@@ -962,10 +1250,14 @@ fn parse_config(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, Stri
         return Err("max-side must be from 16 to 4096".into());
     }
     let idle = idle_seconds.unwrap_or(DEFAULT_IDLE_SECONDS);
+    if transport == TransportKind::Stdio && chosen_url.is_some() {
+        return Err("STONEMESH_API_URL cannot be combined with stdio transport".into());
+    }
     Ok(Parsed {
         config: Config {
             port: chosen_port,
             port_fixed,
+            transport,
             exe,
             auto_launch,
             show,
@@ -998,8 +1290,8 @@ fn run() -> i32 {
     }
     let mut viewer = Viewer::new(parsed.config);
     viewer.debug(&format!(
-        "ready (port {}, max side {}, idle {:?})",
-        viewer.port, viewer.max_side, viewer.idle_timeout
+        "ready (transport {:?}, port {}, max side {}, idle {:?})",
+        viewer.transport, viewer.port, viewer.max_side, viewer.idle_timeout
     ));
     serve(&mut viewer)
 }
@@ -1050,6 +1342,18 @@ mod tests {
         assert!(parse_config(args(&["--port", "0"])).is_err());
         assert!(parse_config(args(&["--max-side", "8"])).is_err());
         assert!(parse_config(args(&["--help"])).unwrap().help.is_some());
+        let stdio = parse_config(args(&["--transport", "stdio"])).unwrap();
+        assert_eq!(stdio.config.transport, TransportKind::Stdio);
+        assert!(parse_config(args(&["--transport", "stdio", "--port", "19000"])).is_err());
+        assert!(parse_config(args(&["--transport", "stdio", "--no-launch"])).is_err());
+        assert!(parse_config(args(&["--transport", "socket"])).is_err());
+        std::env::set_var("STONEMESH_API_PORT", "not-a-port");
+        assert!(parse_config(args(&[])).is_err());
+        let stdio = parse_config(args(&["--transport", "stdio"])).unwrap();
+        assert_eq!(stdio.config.transport, TransportKind::Stdio);
+        assert_eq!(stdio.config.port, DEFAULT_PORT);
+        assert!(!stdio.config.port_fixed);
+        std::env::remove_var("STONEMESH_API_PORT");
     }
 
     #[test]
@@ -1065,6 +1369,6 @@ mod tests {
         let Json::Arr(items) = tools else {
             panic!("tools.json must be an array");
         };
-        assert_eq!(items.len(), 13);
+        assert_eq!(items.len(), 14);
     }
 }

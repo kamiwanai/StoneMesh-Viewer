@@ -99,6 +99,7 @@ impl<'a> Builder<'a> {
             vertices: Vec::new(),
             color,
             texture,
+            ..Default::default()
         });
         self.part_of[key] = index;
         Some(index)

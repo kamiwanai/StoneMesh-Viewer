@@ -632,6 +632,137 @@
     }
   },
   {
+    "name": "compare_models",
+    "title": "Compare two models headlessly",
+    "description": "Compare a reference model and a candidate model in one headless viewer using the same reference-anchored camera, returning metrics only (no PNG/images and no file writes). Checks GET /v1/capabilities and contract versions first; compare requires a headless viewer (the MCP server launches one hidden by default, while an attached visible viewer is left unchanged and rejected explicitly). Inputs are bounded: reference/candidate must be existing OBJ/FBX/GLB/glTF files, and views, passes, size, tile_size, tolerances, and timeout_ms are validated against viewer capabilities. The JSON result preserves status (complete, incomplete, cancelled, or error), qa_status, input identities, frame, per-view metrics, worst tiles, and errors; non-complete responses are returned as MCP results with isError=true and are never reported as success. Tolerances only classify pixel mismatches and tile reasons; they are not acceptance verdicts.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "reference": {
+          "type": "string",
+          "description": "Reference model file: OBJ, FBX, GLB, or glTF. Absolute path recommended; relative paths resolve against the MCP working directory."
+        },
+        "candidate": {
+          "type": "string",
+          "description": "Candidate model file: OBJ, FBX, GLB, or glTF. Absolute path recommended; relative paths resolve against the MCP working directory."
+        },
+        "framing": {
+          "type": "string",
+          "enum": [
+            "reference"
+          ],
+          "default": "reference",
+          "description": "Only 'reference' is supported: both models are rendered with the reference scene's frame."
+        },
+        "views": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "description": "Camera views applied identically to both models. Omit for the default view. The viewer capabilities limit the maximum count.",
+          "items": {
+            "type": "object",
+            "properties": {
+              "yaw_deg": {
+                "type": "number",
+                "description": "Horizontal orbit angle in degrees, normalized by the viewer."
+              },
+              "pitch_deg": {
+                "type": "number",
+                "minimum": -89.9,
+                "maximum": 89.9,
+                "description": "Vertical orbit angle in degrees."
+              },
+              "zoom": {
+                "type": "number",
+                "minimum": 0.03,
+                "maximum": 80,
+                "description": "Zoom factor; 1 is framed to fit."
+              },
+              "pan_x": {
+                "type": "number",
+                "minimum": -10,
+                "maximum": 10,
+                "description": "Horizontal pan in screen half-extents."
+              },
+              "pan_y": {
+                "type": "number",
+                "minimum": -10,
+                "maximum": 10,
+                "description": "Vertical pan in screen half-extents."
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "passes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "string",
+            "enum": [
+              "coverage",
+              "depth",
+              "base_color",
+              "alpha"
+            ]
+          },
+          "description": "Comparison passes. Defaults to all passes supported by the viewer; unsupported passes (for example normals, ids, uv) are rejected explicitly."
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 1024,
+          "default": 512,
+          "description": "Square render size per model in pixels. Effective bounds come from viewer capabilities."
+        },
+        "tile_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 32,
+          "description": "Tile edge in pixels used for worst-zone metrics. Effective bounds come from viewer capabilities."
+        },
+        "depth_tolerance": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1000000,
+          "default": 0,
+          "description": "Depth mismatch tolerance (default exact 0). Classifies pixel mismatch counts, not an acceptance verdict."
+        },
+        "color_tolerance": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "default": 0,
+          "description": "Per-channel base-color mismatch tolerance (default exact 0). Classifies pixel mismatch counts, not an acceptance verdict."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 20000,
+          "description": "Compare time budget in milliseconds (mapped to API time_budget_ms). Effective bounds come from viewer capabilities; exceeded budgets return a structured cancelled/timed_out response, not success."
+        },
+        "return_images": {
+          "type": "boolean",
+          "default": false,
+          "description": "Must stay false (default). compare_models returns metrics only; true is rejected explicitly and no PNG/images are requested."
+        }
+      },
+      "required": [
+        "reference",
+        "candidate"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Compare two models headlessly",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
     "name": "close_viewer",
     "title": "Stop the background viewer",
     "description": "Stop the StoneMesh Viewer process if this MCP server started it. If the viewer was started externally (for example a visible window), it is left running. The next tool call that needs the viewer will start it again.",

@@ -4,6 +4,15 @@ StoneMesh Viewer is a portable viewer for FBX, OBJ, GLB, and glTF 2.0 models on 
 
 ![StoneMesh Viewer — textured model, folders, thumbnails, and polygon statistics](assets/viewer.png)
 
+## Version 0.6.0 highlights
+
+- Fast model navigation, lazy thumbnails, filename overlay and smoother delete/undo notice.
+- F2 rename, familiar Windows copy/cut/paste/undo and file properties controls.
+- GLB/glTF rig and skin animation inspection (R); FBX skin animation is not supported. The animation path is opt-in.
+- One-click **Open in Blender** with a delayed tooltip, when Blender is installed.
+- Pair comparison and report/API workflow with common framing, coverage, depth, color and alpha diagnostics. The direct MCP-to-Viewer stdio transport is opt-in (`--transport stdio`); HTTP is still the default.
+- Optional Windows Explorer **GLB thumbnail provider** (`StoneMeshThumb.dll` plus `register.ps1` / `unregister.ps1`). It supports standard and KHR_mesh_quantization positions and renders fast geometry-only thumbnails. This is not a full-textured preview pane. Install only if desired using the registration instructions in [shell-thumb/README.md](shell-thumb/README.md); existing file associations are not replaced.
+
 ## Running
 
 Download `StoneMeshViewer.exe` from [Releases](https://github.com/kamiwanai/StoneMesh-Viewer/releases) and run it. The single EXE is all you need. No installation or Windows registration is required. Pick a model in the dialog or drag one from Explorer onto the EXE icon.
@@ -51,12 +60,13 @@ When moving to the 10th model, the 10th starts loading first, followed by the 9t
 
 ## Agent access: local API and MCP
 
-StoneMesh Viewer can be used by coding agents (OpenCode, Codex, Claude Code, Cursor, and other MCP clients) as a model-inspection tool: open models or folders, read geometry and asset metadata (bounds, materials, textures/missing textures, UV sets, animations, skeleton, LOD hints, content hash), orbit the camera, toggle textures and polygon edges, capture clean PNG screenshots from different angles, batch-scan folders, render labeled contact sheets, and check external reference links after renames or moves.
+StoneMesh Viewer can be used by coding agents (OpenCode, Codex, Claude Code, Cursor, and other MCP clients) as a model-inspection tool: open models or folders, read geometry and asset metadata (bounds, materials, textures/missing textures, UV sets, animations, skeleton, LOD hints, content hash), orbit the camera, toggle textures and polygon edges, capture clean PNG screenshots from different angles, batch-scan folders, render labeled contact sheets, check external reference links after renames or moves, and compare two models headlessly for structured metrics without images or file writes (`compare_models`, backed by `GET /v1/capabilities` + `POST /v1/compare`).
 
 The integration has two parts:
 
 - **Built-in local HTTP API** — opt-in with `--api` (or `--headless`), bound to `127.0.0.1` only. Default port is `17865` (override with `--api-port` or `STONEMESH_API_PORT`).
 - **MCP server** — `dist\StoneMeshMcp.exe` (source: [`mcp/src/main.rs`](mcp/src/main.rs)), a small native Rust stdio server with no runtime dependencies beyond Windows and the viewer EXE. It uses about 0.5–0.7 MB of private working set while idle, starts the viewer on demand in hidden headless mode (or attaches to an already running API), stops the viewer after 60 seconds idle (`STONEMESH_IDLE_TIMEOUT`), and exits when the MCP session ends. MCP clients start it automatically when they start, so no separate service or PC-startup task is needed.
+- **Optional direct stdio transport** — opt in with `--transport stdio` / `STONEMESH_TRANSPORT=stdio` to have MCP launch its own `StoneMeshViewer.exe --stdio --headless` child over bounded framed stdin/stdout instead of loopback HTTP. The default stays HTTP for MeshPipeline compatibility; see [`mcp/README.md`](mcp/README.md) for the framing, limits, cancellation and shutdown behavior.
 
 ```powershell
 .\dist\StoneMeshViewer.exe --api                    # visible window + API on 127.0.0.1:17865
@@ -121,6 +131,8 @@ When enabled, the API lives at `http://127.0.0.1:17865` (or the chosen port):
 | `POST /v1/view` | Set `textures` and/or `edges` for the live view. |
 | `GET/POST /v1/screenshot` | Return a clean PNG (`resolution`/`width`/`height`/camera/flags), or save it and return JSON when `save` is given. |
 | `POST /v1/check_references` `{"path":"..."}` | Check external references (OBJ mtllib/MTL textures, glTF/GLB buffers/images, FBX textures) and report ok/missing/invalid. |
+| `GET /v1/capabilities` | Compare contract/version negotiation view: supported passes, `--headless` requirement, bounds, feature flags (no images/writes). |
+| `POST /v1/compare` | Headless-only metrics comparison of `reference` and `candidate` using a shared reference frame; returns structured complete/incomplete/cancelled/error status and worst tiles, no PNG/images, no writes. Visible `--api` rejects with `headless_required`. |
 
 ```powershell
 curl.exe http://127.0.0.1:17865/v1/health

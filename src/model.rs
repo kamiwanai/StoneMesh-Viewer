@@ -52,11 +52,81 @@ pub fn polygon_triangle(mut tri: [Vertex; 3], corners: [usize; 3], count: usize)
     }
     tri
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+    // Explicit legacy policy for OBJ/FBX: the single-model textured view has
+    // always applied a cutout at 0.18. This is not glTF OPAQUE.
+    #[default]
+    LegacyCutout,
+}
+pub const DEFAULT_ALPHA_CUTOFF: f32 = 0.5;
+pub const LEGACY_ALPHA_CUTOFF: f32 = 0.18;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WrapMode {
+    #[default]
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+impl WrapMode {
+    pub fn index(self) -> usize {
+        match self {
+            WrapMode::Repeat => 0,
+            WrapMode::ClampToEdge => 1,
+            WrapMode::MirroredRepeat => 2,
+        }
+    }
+}
+pub fn alpha_cutoff_or_default(value: Option<f32>) -> f32 {
+    match value {
+        Some(v) if v.is_finite() => v.max(0.0),
+        _ => DEFAULT_ALPHA_CUTOFF,
+    }
+}
+// KHR_texture_transform: scale each axis, rotate around (0, 0), then translate.
+pub fn uv_affine(scale: [f32; 2], rotation: f32, offset: [f32; 2]) -> [[f32; 3]; 2] {
+    let (sin, cos) = rotation.sin_cos();
+    [
+        [cos * scale[0], -sin * scale[1], offset[0]],
+        [sin * scale[0], cos * scale[1], offset[1]],
+    ]
+}
+pub fn apply_uv_affine(uv: [f32; 2], m: [[f32; 3]; 2]) -> [f32; 2] {
+    [
+        m[0][0] * uv[0] + m[0][1] * uv[1] + m[0][2],
+        m[1][0] * uv[0] + m[1][1] * uv[1] + m[1][2],
+    ]
+}
+#[derive(Debug)]
 pub struct Part {
     pub vertices: Vec<Vertex>,
+    /// glTF node has a skin: omitted from static batches while rig skin draws.
+    pub skinned: bool,
     pub color: [f32; 3],
     pub texture: Option<usize>,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub alpha_factor: f32,
+    pub wrap_s: WrapMode,
+    pub wrap_t: WrapMode,
+}
+impl Default for Part {
+    fn default() -> Self {
+        Self {
+            vertices: Vec::new(),
+            skinned: false,
+            color: [0.0; 3],
+            texture: None,
+            alpha_mode: AlphaMode::LegacyCutout,
+            alpha_cutoff: LEGACY_ALPHA_CUTOFF,
+            alpha_factor: 1.0,
+            wrap_s: WrapMode::Repeat,
+            wrap_t: WrapMode::Repeat,
+        }
+    }
 }
 #[derive(Debug)]
 pub enum Image {
@@ -243,6 +313,35 @@ mod tests {
         assert!(is_lod_name("tree-lod-2"));
         assert!(!is_lod_name("lodash"));
         assert!(!is_lod_name("model"));
+    }
+
+    #[test]
+    fn part_defaults_use_explicit_legacy_cutout_and_wrap_repeat() {
+        let part = Part::default();
+        assert_eq!(part.alpha_mode, AlphaMode::LegacyCutout);
+        assert_eq!(part.alpha_cutoff, LEGACY_ALPHA_CUTOFF);
+        assert_eq!(part.alpha_factor, 1.0);
+        assert_eq!(part.wrap_s, WrapMode::Repeat);
+        assert_eq!(part.wrap_t, WrapMode::Repeat);
+        assert_eq!(alpha_cutoff_or_default(None), 0.5);
+        assert_eq!(alpha_cutoff_or_default(Some(0.25)), 0.25);
+        assert_eq!(alpha_cutoff_or_default(Some(-1.0)), 0.0);
+        assert_eq!(alpha_cutoff_or_default(Some(f32::NAN)), 0.5);
+        assert_eq!(alpha_cutoff_or_default(Some(f32::INFINITY)), 0.5);
+        assert_eq!(WrapMode::Repeat.index(), 0);
+        assert_eq!(WrapMode::ClampToEdge.index(), 1);
+        assert_eq!(WrapMode::MirroredRepeat.index(), 2);
+    }
+    #[test]
+    fn texture_transform_scales_rotates_then_translates() {
+        let m = uv_affine([16.0, 2.0], std::f32::consts::FRAC_PI_2, [1.0, 2.0]);
+        let uv = apply_uv_affine([0.25, 0.75], m);
+        assert!((uv[0] + 0.5).abs() < 1e-5 && (uv[1] - 6.0).abs() < 1e-5);
+        let identity = uv_affine([1.0, 1.0], 0.0, [0.0, 0.0]);
+        assert_eq!(apply_uv_affine([0.25, 0.75], identity), [0.25, 0.75]);
+        let scaled = uv_affine([2.0, 4.0], 0.0, [0.1, -0.2]);
+        let uv = apply_uv_affine([0.5, 0.25], scaled);
+        assert!((uv[0] - 1.1).abs() < 1e-5 && (uv[1] - 0.8).abs() < 1e-5);
     }
 
     #[test]

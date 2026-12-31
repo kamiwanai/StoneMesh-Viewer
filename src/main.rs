@@ -1,8 +1,11 @@
 #![windows_subsystem = "windows"]
 mod api;
+mod blender;
+mod compare;
 mod fbx;
 mod fbx_compat;
 mod gltf_loader;
+mod gltf_rig;
 mod graphics;
 mod i18n;
 mod json;
@@ -10,6 +13,10 @@ mod library;
 mod model;
 mod obj;
 mod refs;
+mod rename_ui;
+mod report;
+mod rig;
+mod rig_ui;
 mod settings;
 mod settings_ui;
 mod shell;
@@ -44,7 +51,7 @@ unsafe fn start() -> Result<()> {
     let options = api::parse_args(std::env::args_os().skip(1))
         .map_err(|error| Error::new(E_INVALIDARG, error))?;
     let path = options.path.or_else(|| {
-        if options.port.is_none() {
+        if options.port.is_none() && !options.stdio {
             ui::pick(HWND::default())
         } else {
             None
@@ -93,7 +100,7 @@ unsafe fn start() -> Result<()> {
         instance,
         None,
     )?;
-    ui::run(hwnd, path, options.port, options.headless)
+    ui::run(hwnd, path, options.port, options.headless, options.stdio)
 }
 fn main() {
     let headless = std::env::args_os().skip(1).any(|arg| arg == "--headless");
