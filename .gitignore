@@ -3,6 +3,29 @@
 /dist/
 /fixtures/
 /logs/
+__pycache__/
+
+# Local workspace, project notes and agent instructions
+/AGENTS.md
+/.agents/
+/.codex/
+/.opencode/
+/opencode.json
+/opencode.jsonc
 /BRIEF.md
 /REPORT.md
-__pycache__/
+/IDEA-*.md
+/PLAN.md
+/TASKS.md
+/NOTES.md
+
+# Machine-specific settings and diagnostic output
+/.env
+/.env.*
+!/.env.example
+/.vscode/
+/.idea/
+/screenshots/
+/bench-results/
+*.log
+*.dmp
