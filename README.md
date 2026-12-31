@@ -4,8 +4,6 @@ StoneMesh Viewer is a portable viewer for FBX, OBJ, GLB, and glTF 2.0 models on 
 
 ![StoneMesh Viewer — textured model, folders, thumbnails, and polygon statistics](assets/viewer.png)
 
-Repository: [kamiwanai/StoneMesh-Viewer](https://github.com/kamiwanai/StoneMesh-Viewer).
-
 ## Running
 
 Download `StoneMeshViewer.exe` from [Releases](https://github.com/kamiwanai/StoneMesh-Viewer/releases) and run it. The single EXE is all you need. No installation or Windows registration is required. Pick a model in the dialog or drag one from Explorer onto the EXE icon.
@@ -33,6 +31,7 @@ The app lists models in the current folder in natural filename order. Moving pas
 | Ctrl + O or Open… | Choose another file |
 | C | Show or hide polygon edges over the model |
 | V | Toggle textured materials and the grey view |
+| Delete | Move the current model to the Recycle Bin after confirmation. The next model opens automatically and a short banner shows which file was moved. Hover the banner to pause its countdown; click Cancel to restore the file |
 | Double-click the scene | Toggle between fullscreen and windowed mode |
 | Esc or × in the top-right corner of the panel | Close StoneMesh Viewer. In fullscreen, click directly in the screen corner |
 
@@ -90,6 +89,6 @@ UI checks require Python and Pillow. Run `python tools/samples.py`, then `python
 - FBX support is limited to what fbx-rs can do. For some non-ASCII properties, a metadata copy is reparsed with characters replaced. Dedicated texture filename nodes are preserved. Concave OBJ polygons may display inaccurately. Quantized coordinates and UVs (`KHR_mesh_quantization`), base texture transforms (`KHR_texture_transform`), and WebP (`EXT_texture_webp`) are supported. Draco and Meshopt are not supported.
 - Model limit is 256 MiB and 12 million vertices after expansion. Above the limit, OBJ/FBX geometry may be incomplete or loading may fail. External resources are resolved through relative local paths. The WebP decoder is built in. Other image formats use Windows WIC codecs. Per-image limits are 64 MiB of input and 70 million pixels. On load, the longest side is scaled down to 2048 pixels. A missing texture leaves the geometry visible.
 - Four loader threads. Two are reserved for the selected model, including repeated navigation during loading. The others prepare neighbors and thumbnails. The ready-scene cache is limited to 32 entries and 512 MiB, estimated from buffer and texture sizes. Temporary decoder and driver memory and up to 256 thumbnails are accounted for separately. Directory reads and sorting are synchronous. Very large directories or models, or slow storage, may cause delays.
-- The app does not write to model folders. Untrusted files still carry parser bugs and resource exhaustion risks. There is no per-file process isolation.
+- The app does not modify model files; Delete only moves the current model to the Recycle Bin after confirmation. Untrusted files still carry parser bugs and resource exhaustion risks. There is no per-file process isolation.
 
 Dependency licenses are listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).

@@ -176,12 +176,13 @@ dependencies = [
 
 [[package]]
 name = "stonemesh-viewer"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "fbx-rs",
  "gltf",
  "image-webp",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

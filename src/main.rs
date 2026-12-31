@@ -9,6 +9,7 @@ mod model;
 mod obj;
 mod settings;
 mod settings_ui;
+mod shell;
 mod ui;
 use windows::{
     core::*,

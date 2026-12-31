@@ -207,6 +207,46 @@ impl Library {
     pub fn get(&self, idx: usize) -> Option<&Loaded> {
         self.cache.get(&idx)
     }
+    pub fn remove(&mut self, idx: usize) {
+        if idx >= self.files.len() {
+            return;
+        }
+        // Workers and queued work refer to indices, so stop all of them and remap
+        // the cache after the list shrinks.
+        for w in &self.workers {
+            if let Some((_, _, cancel)) = &w.busy {
+                cancel.store(true, Relaxed);
+            }
+        }
+        self.files.remove(idx);
+        let remap = |i: usize| -> Option<usize> {
+            if i < idx {
+                Some(i)
+            } else if i > idx {
+                Some(i - 1)
+            } else {
+                None
+            }
+        };
+        self.cache = std::mem::take(&mut self.cache)
+            .into_iter()
+            .filter_map(|(i, v)| remap(i).map(|j| (j, v)))
+            .collect();
+        self.thumbs = std::mem::take(&mut self.thumbs)
+            .into_iter()
+            .filter_map(|(i, v)| remap(i).map(|j| (j, v)))
+            .collect();
+        self.lru = std::mem::take(&mut self.lru)
+            .into_iter()
+            .filter_map(remap)
+            .collect();
+        self.thumb_order = std::mem::take(&mut self.thumb_order)
+            .into_iter()
+            .filter_map(remap)
+            .collect();
+        self.queue.clear();
+        self.priority.clear();
+    }
     pub fn clear_errors(&mut self) {
         self.cache.retain(|_, value| value.is_ok());
         self.lru.retain(|idx| self.cache.contains_key(idx));
@@ -458,5 +498,56 @@ mod tests {
         lib.plan(39, -1, 0..0);
         assert!(!take(&inbox).iter().any(|(_, t)| t.idx == 39));
         assert_eq!(&lib.priority[..3], &[39, 38, 0]);
+    }
+    #[test]
+    fn remove_cancels_work_and_remaps_caches() {
+        let (mut lib, inbox, send) = harness();
+        lib.cache.insert(0, Err("zero".into()));
+        lib.cache.insert(2, Err("deleted".into()));
+        lib.cache.insert(3, Err("three".into()));
+        lib.thumbs.insert(1, vec![1]);
+        lib.thumbs.insert(2, vec![2]);
+        lib.thumbs.insert(3, vec![3]);
+        lib.thumb_order = [1, 2, 3].into();
+        lib.lru = [0, 2, 3].into();
+        lib.plan(1, 1, 0..4);
+        let old = take(&inbox);
+        assert!(!old.is_empty());
+        lib.remove(2);
+        assert_eq!(lib.files.len(), 39);
+        assert_eq!(lib.files[2], PathBuf::from("3.obj"));
+        assert!(old.iter().all(|(_, t)| t.cancel.load(Relaxed)));
+        assert_eq!(lib.cache.len(), 2);
+        assert_eq!(
+            lib.cache
+                .get(&0)
+                .and_then(|r| r.as_ref().err().map(String::as_str)),
+            Some("zero")
+        );
+        assert_eq!(
+            lib.cache
+                .get(&2)
+                .and_then(|r| r.as_ref().err().map(String::as_str)),
+            Some("three")
+        );
+        assert_eq!(lib.thumbs.get(&1), Some(&vec![1]));
+        assert_eq!(lib.thumbs.get(&2), Some(&vec![3]));
+        assert_eq!(lib.thumbs.len(), 2);
+        assert_eq!(lib.thumb_order, [1, 2]);
+        assert_eq!(lib.lru, [0, 2]);
+        assert!(lib.queue.is_empty());
+        assert!(lib.priority.is_empty());
+        lib.plan(1, 1, 0..4);
+        assert!(take(&inbox).iter().any(|(_, t)| t.idx == 1 && t.full));
+        for (worker, task) in old {
+            send.send(Completion {
+                worker,
+                task,
+                result: Err("obsolete".into()),
+                ms: 0.,
+            })
+            .unwrap();
+        }
+        assert!(lib.accept(1).is_empty());
     }
 }

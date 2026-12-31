@@ -4,6 +4,7 @@ use crate::{
     library::*,
     settings,
     settings_ui::{self, CHANGED},
+    shell,
 };
 use std::{
     ffi::OsString,
@@ -17,6 +18,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::Gdi::*,
+        System::Threading::{AttachThreadInput, GetCurrentThreadId},
         UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
 };
@@ -25,6 +27,24 @@ const CLOSE_W: i32 = 48;
 const GEAR_W: i32 = 42;
 const HEADER_H: i32 = 42;
 const COUNTER_W: i32 = 130;
+const NOTICE_TIMER: usize = 1;
+const NOTICE_TIME: u32 = 3000;
+const NOTICE_TICK: u32 = 50;
+const NOTICE_Y: i32 = 18;
+const NOTICE_H: i32 = 48;
+const NOTICE_BTN_W: i32 = 96;
+
+fn notice_rect(w: i32) -> RECT {
+    let width = (w - 48).clamp(240, 760);
+    rect((w - width) / 2, NOTICE_Y, width, NOTICE_H)
+}
+fn notice_button_rect(w: i32) -> RECT {
+    let r = notice_rect(w);
+    rect(r.right - 8 - NOTICE_BTN_W, r.top + 7, NOTICE_BTN_W, 30)
+}
+fn in_rect(r: RECT, x: i32, y: i32) -> bool {
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
 
 fn close_rect(w: i32) -> RECT {
     rect(w - CLOSE_W, 0, CLOSE_W, HEADER_H)
@@ -154,6 +174,15 @@ unsafe fn text(dc: HDC, mut r: RECT, s: &str, center: bool, bright: bool) {
             | if center { DT_CENTER } else { DT_LEFT },
     );
 }
+struct Notice {
+    message: String,
+    file: String,
+    undo: shell::Recycled,
+    remaining_ms: u32,
+    last: Instant,
+    paused: bool,
+    button_hover: bool,
+}
 struct View {
     hwnd: HWND,
     lib: Library,
@@ -170,6 +199,7 @@ struct View {
     textures: bool,
     cam: Camera,
     drag: u32,
+    close_pressed: bool,
     last: (i32, i32),
     w: i32,
     h: i32,
@@ -177,6 +207,7 @@ struct View {
     trace: bool,
     epoch: Instant,
     pending: Option<(Instant, bool)>,
+    notice: Option<Notice>,
     font: HFONT,
     lang: Lang,
 }
@@ -222,10 +253,11 @@ impl View {
         self.direction = dir;
         self.cam = Camera::default();
         let cols = (self.w / TILE).max(1) as usize;
+        let max_start = self.lib.files.len().saturating_sub(cols);
         if idx < self.start || idx >= self.start + cols {
-            self.start = idx
-                .saturating_sub(cols / 2)
-                .min(self.lib.files.len().saturating_sub(cols));
+            self.start = idx.saturating_sub(cols / 2).min(max_start);
+        } else {
+            self.start = self.start.min(max_start);
         }
         self.plan();
         let title = if let Some(p) = self.lib.files.get(idx) {
@@ -247,6 +279,64 @@ impl View {
         if !self.lib.files.is_empty() {
             let i = (self.idx as isize + dir).rem_euclid(self.lib.files.len() as isize);
             self.select(i as usize, dir.signum())
+        }
+    }
+    unsafe fn delete_current(&mut self) {
+        let Some(path) = self.lib.files.get(self.idx).cloned() else {
+            return;
+        };
+        let file = name(&path);
+        let title = HSTRING::from(self.lang.delete_title());
+        let question = HSTRING::from(self.lang.confirm_delete(&file));
+        if MessageBoxW(
+            self.hwnd,
+            &question,
+            &title,
+            MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            return;
+        }
+        let recycled = match shell::recycle(&path) {
+            Ok(recycled) => recycled,
+            Err(error) => {
+                let message = HSTRING::from(self.lang.delete_failed(&file, &error));
+                MessageBoxW(self.hwnd, &message, &title, MB_OK | MB_ICONERROR);
+                return;
+            }
+        };
+        self.lib.remove(self.idx);
+        let next = self.idx.min(self.lib.files.len().saturating_sub(1));
+        self.select(next, 1);
+        self.notice = Some(Notice {
+            message: self.lang.deleted_to_recycle_bin(&file),
+            file,
+            undo: recycled,
+            remaining_ms: NOTICE_TIME,
+            last: Instant::now(),
+            paused: false,
+            button_hover: false,
+        });
+        let _ = SetTimer(self.hwnd, NOTICE_TIMER, NOTICE_TICK, None);
+    }
+    unsafe fn undo_delete(&mut self) {
+        let Some(notice) = self.notice.take() else {
+            return;
+        };
+        let _ = KillTimer(self.hwnd, NOTICE_TIMER);
+        match shell::restore(&notice.undo) {
+            Ok(()) => self.folder(notice.undo.original.clone()),
+            Err(error) => {
+                let title = HSTRING::from(self.lang.delete_title());
+                let message = HSTRING::from(self.lang.restore_failed(&notice.file, &error));
+                MessageBoxW(self.hwnd, &message, &title, MB_OK | MB_ICONERROR);
+                let mut notice = notice;
+                notice.last = Instant::now();
+                notice.paused = false;
+                notice.button_hover = false;
+                self.notice = Some(notice);
+                let _ = SetTimer(self.hwnd, NOTICE_TIMER, NOTICE_TICK, None);
+            }
         }
     }
     unsafe fn toggle(&mut self) {
@@ -440,6 +530,35 @@ impl View {
                 );
             }
         }
+        if let Some(notice) = &self.notice {
+            let r = notice_rect(w);
+            fill(dc, r, 0x303030);
+            fill(dc, rect(r.left, r.top, r.right - r.left, 1), 0x606060);
+            let button = notice_button_rect(w);
+            let over = notice.button_hover || in_rect(button, self.hover.0, self.hover.1);
+            fill(dc, button, if over { 0x555555 } else { 0x404040 });
+            text(dc, button, self.lang.cancel(), true, true);
+            text(
+                dc,
+                RECT {
+                    left: r.left + 16,
+                    top: r.top,
+                    right: button.left - 12,
+                    bottom: r.bottom - 4,
+                },
+                &notice.message,
+                false,
+                true,
+            );
+            let bar_y = r.bottom - 4;
+            let width = r.right - r.left;
+            fill(dc, rect(r.left, bar_y, width, 4), 0x181818);
+            let progress =
+                ((width as f32) * notice.remaining_ms as f32 / NOTICE_TIME as f32).round() as i32;
+            if progress > 0 {
+                fill(dc, rect(r.left, bar_y, progress, 4), 0xffffff);
+            }
+        }
         SelectObject(dc, old);
     }
     unsafe fn event(&mut self, msg: &MSG) -> bool {
@@ -489,6 +608,7 @@ impl View {
                     27 => PostQuitMessage(0),
                     37 => self.step(-1),
                     39 => self.step(1),
+                    46 if first => self.delete_current(),
                     67 if first => {
                         self.edges = !self.edges;
                         self.save_view_settings();
@@ -505,10 +625,61 @@ impl View {
                     _ => return false,
                 }
             }
+            WM_TIMER if msg.wParam.0 == NOTICE_TIMER => {
+                let now = Instant::now();
+                let mut cursor = POINT::default();
+                let pos = (GetCursorPos(&mut cursor).is_ok()
+                    && ScreenToClient(self.hwnd, &mut cursor).as_bool())
+                .then_some((cursor.x, cursor.y));
+                let mut redraw = false;
+                let mut clear = false;
+                if let Some(notice) = &mut self.notice {
+                    let dt = now
+                        .duration_since(notice.last)
+                        .as_millis()
+                        .min(u32::MAX as u128) as u32;
+                    notice.last = now;
+                    let over_notice =
+                        pos.is_some_and(|(cx, cy)| in_rect(notice_rect(self.w), cx, cy));
+                    let over_button =
+                        pos.is_some_and(|(cx, cy)| in_rect(notice_button_rect(self.w), cx, cy));
+                    redraw = notice.paused != over_notice || notice.button_hover != over_button;
+                    notice.paused = over_notice;
+                    notice.button_hover = over_button;
+                    if !over_notice {
+                        if dt >= notice.remaining_ms {
+                            clear = true;
+                        } else {
+                            notice.remaining_ms -= dt;
+                            redraw = true;
+                        }
+                    }
+                } else {
+                    let _ = KillTimer(self.hwnd, NOTICE_TIMER);
+                }
+                if let Some((cx, cy)) = pos {
+                    if (0..self.w).contains(&cx) && (0..self.h).contains(&cy) {
+                        self.hover = (cx, cy);
+                    } else if self.drag == 0 {
+                        self.hover = (-1, -1);
+                    }
+                }
+                if clear {
+                    self.notice = None;
+                }
+                return redraw || clear;
+            }
+            WM_LBUTTONDBLCLK if self.notice.is_some() && in_rect(notice_rect(self.w), x, y) => {}
             WM_LBUTTONDBLCLK if !self.panel => self.toggle(),
+            WM_LBUTTONDOWN if self.notice.is_some() && in_rect(notice_rect(self.w), x, y) => {
+                if in_rect(notice_button_rect(self.w), x, y) {
+                    self.undo_delete();
+                }
+            }
             WM_LBUTTONDOWN if self.panel => {
                 if over_close(self.w, x, y) {
-                    PostQuitMessage(0);
+                    self.close_pressed = true;
+                    SetCapture(self.hwnd);
                     return false;
                 }
                 if over_gear(self.w, x, y) {
@@ -543,8 +714,14 @@ impl View {
                 return false;
             }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => {
+                let close =
+                    self.close_pressed && msg.message == WM_LBUTTONUP && over_close(self.w, x, y);
+                self.close_pressed = false;
                 self.drag = 0;
                 let _ = ReleaseCapture();
+                if close {
+                    PostQuitMessage(0);
+                }
                 return false;
             }
             WM_MOUSEMOVE => {
@@ -560,7 +737,7 @@ impl View {
                         self.cam.y -= dy * 2. / self.h as f32;
                     }
                 } else {
-                    let show = y < 7 || (self.panel && y < BOTTOM);
+                    let show = self.close_pressed || y < 7 || (self.panel && y < BOTTOM);
                     if show != self.panel {
                         self.panel = show;
                         self.plan();
@@ -641,6 +818,7 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
         textures: saved.textures,
         cam: Camera::default(),
         drag: 0,
+        close_pressed: false,
         last: (0, 0),
         w: 1000,
         h: 700,
@@ -648,11 +826,27 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
         trace: std::env::var_os("STONEMESH_TRACE").is_some(),
         epoch,
         pending: None,
+        notice: None,
         font: CreateFontW(-17, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")),
         lang: Lang::current(),
     };
     view.toggle();
+    let fg = GetForegroundWindow();
+    let fg_thread = if fg.is_invalid() {
+        0
+    } else {
+        GetWindowThreadProcessId(fg, None)
+    };
+    let thread = GetCurrentThreadId();
+    if fg_thread != 0 && fg_thread != thread {
+        let _ = AttachThreadInput(thread, fg_thread, true);
+    }
+    let _ = BringWindowToTop(hwnd);
     let _ = SetForegroundWindow(hwnd);
+    let _ = SetFocus(hwnd);
+    if fg_thread != 0 && fg_thread != thread {
+        let _ = AttachThreadInput(thread, fg_thread, false);
+    }
     view.folder(path);
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

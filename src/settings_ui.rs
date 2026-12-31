@@ -44,6 +44,7 @@ static OPEN: AtomicIsize = AtomicIsize::new(0);
 struct State {
     owner: HWND,
     hover: (i32, i32),
+    close_pressed: bool,
     font: HFONT,
 }
 
@@ -52,6 +53,7 @@ impl State {
         Self {
             owner,
             hover: (-1, -1),
+            close_pressed: false,
             font: CreateFontW(-17, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")),
         }
     }
@@ -147,10 +149,6 @@ impl State {
     }
 
     unsafe fn click(&mut self, hwnd: HWND, x: i32, y: i32) {
-        if in_rect(close_rect(), x, y) {
-            let _ = DestroyWindow(hwnd);
-            return;
-        }
         for i in 0..2 {
             if in_rect(row_rect(i), x, y) {
                 settings::update(|s| {
@@ -323,7 +321,27 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_LBUTTONDOWN => {
             let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
-            state.click(hwnd, x, y);
+            if in_rect(close_rect(), x, y) {
+                state.close_pressed = true;
+                let _ = SetCapture(hwnd);
+            } else {
+                state.click(hwnd, x, y);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+            if state.close_pressed {
+                state.close_pressed = false;
+                let _ = ReleaseCapture();
+                if in_rect(close_rect(), x, y) {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CANCELMODE | WM_CAPTURECHANGED => {
+            state.close_pressed = false;
             LRESULT(0)
         }
         WM_KEYDOWN if wparam.0 as u16 == 27 => {

@@ -126,6 +126,42 @@ impl Lang {
         }
     }
 
+    pub fn delete_title(self) -> &'static str {
+        self.pick("Move to Recycle Bin", "Переместить в корзину")
+    }
+
+    pub fn confirm_delete(self, file: &str) -> String {
+        match self {
+            Self::En => format!("Move \"{file}\" to the Recycle Bin?"),
+            Self::Ru => format!("Переместить «{file}» в корзину?"),
+        }
+    }
+
+    pub fn delete_failed(self, file: &str, error: &str) -> String {
+        match self {
+            Self::En => format!("Could not move {file} to the Recycle Bin: {error}"),
+            Self::Ru => format!("Не удалось переместить {file} в корзину: {error}"),
+        }
+    }
+
+    pub fn deleted_to_recycle_bin(self, file: &str) -> String {
+        match self {
+            Self::En => format!("Moved to Recycle Bin: {file}"),
+            Self::Ru => format!("Перемещено в корзину: {file}"),
+        }
+    }
+
+    pub fn cancel(self) -> &'static str {
+        self.pick("Cancel", "Отменить")
+    }
+
+    pub fn restore_failed(self, file: &str, error: &str) -> String {
+        match self {
+            Self::En => format!("Could not restore {file}: {error}"),
+            Self::Ru => format!("Не удалось вернуть {file}: {error}"),
+        }
+    }
+
     pub fn up(self) -> &'static str {
         self.pick("↑  Up", "↑  Вверх")
     }
@@ -265,6 +301,42 @@ mod tests {
         );
         assert_eq!(Lang::En.loading("a.glb"), "Loading     a.glb");
         assert_eq!(Lang::Ru.loading("a.glb"), "Загрузка     a.glb");
+        assert_eq!(Lang::En.delete_title(), "Move to Recycle Bin");
+        assert_eq!(Lang::Ru.delete_title(), "Переместить в корзину");
+        assert_eq!(
+            Lang::En.confirm_delete("a.glb"),
+            "Move \"a.glb\" to the Recycle Bin?"
+        );
+        assert_eq!(
+            Lang::Ru.confirm_delete("a.glb"),
+            "Переместить «a.glb» в корзину?"
+        );
+        assert_eq!(
+            Lang::En.delete_failed("a.glb", "bad"),
+            "Could not move a.glb to the Recycle Bin: bad"
+        );
+        assert_eq!(
+            Lang::Ru.delete_failed("a.glb", "bad"),
+            "Не удалось переместить a.glb в корзину: bad"
+        );
+        assert_eq!(
+            Lang::En.deleted_to_recycle_bin("a.glb"),
+            "Moved to Recycle Bin: a.glb"
+        );
+        assert_eq!(
+            Lang::Ru.deleted_to_recycle_bin("a.glb"),
+            "Перемещено в корзину: a.glb"
+        );
+        assert_eq!(Lang::En.cancel(), "Cancel");
+        assert_eq!(Lang::Ru.cancel(), "Отменить");
+        assert_eq!(
+            Lang::En.restore_failed("a.glb", "bad"),
+            "Could not restore a.glb: bad"
+        );
+        assert_eq!(
+            Lang::Ru.restore_failed("a.glb", "bad"),
+            "Не удалось вернуть a.glb: bad"
+        );
         assert_eq!(Lang::En.settings_title(), "Settings");
         assert_eq!(Lang::Ru.settings_title(), "Настройки");
         assert_eq!(Lang::En.polygon_edges(), "Polygon edges");
