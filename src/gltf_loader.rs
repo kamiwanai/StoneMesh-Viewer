@@ -1,6 +1,6 @@
 use crate::{
     i18n::{tr, tr_owned},
-    model::{self, Image, Model, Part, Vertex, MAX_VERTICES},
+    model::{self, Image, Model, ModelMeta, Part, Vertex, MAX_VERTICES},
 };
 use gltf::json;
 use gltf::json::accessor::{ComponentType, Type as AccessorType};
@@ -91,12 +91,14 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
     }
     let buffers = load_buffers(root, gltf.blob.as_deref(), parent);
     model::checkpoint()?;
+    let meta = collect_meta(root, parent);
     let mut loader = Loader {
         root,
         buffers: &buffers,
         parent,
         model: Model {
             quads: None,
+            meta,
             ..Default::default()
         },
         part_map: HashMap::new(),
@@ -108,6 +110,87 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
     };
     loader.traverse()?;
     Ok(loader.model)
+}
+
+fn collect_meta(root: &json::Root, parent: &Path) -> ModelMeta {
+    let mut meta = ModelMeta::default();
+    for material in &root.materials {
+        if let Some(name) = material.name.as_deref() {
+            model::push_unique(&mut meta.material_names, name);
+        }
+    }
+    for (index, image) in root.images.iter().enumerate() {
+        let name = image
+            .name
+            .clone()
+            .or_else(|| image.uri.clone())
+            .unwrap_or_else(|| format!("embedded_{}", index + 1));
+        if image.buffer_view.is_some()
+            || image
+                .uri
+                .as_deref()
+                .is_some_and(|uri| uri.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")))
+        {
+            model::record_texture(&mut meta, &name, "embedded", None);
+        } else if let Some(uri) = image.uri.as_deref() {
+            let resolved = percent_decode_str(uri)
+                .ok()
+                .and_then(|decoded| model::resource(parent, &decoded))
+                .filter(|path| path.is_file());
+            match resolved {
+                Some(path) => model::record_texture(
+                    &mut meta,
+                    &name,
+                    "file",
+                    Some(path.to_string_lossy().into_owned()),
+                ),
+                None => model::record_texture(&mut meta, &name, "missing", None),
+            }
+        } else {
+            model::record_texture(&mut meta, &name, "missing", None);
+        }
+    }
+    for (index, animation) in root.animations.iter().enumerate() {
+        let name = animation
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("animation_{}", index + 1));
+        model::push_unique(&mut meta.animations, &name);
+    }
+    meta.skins = root.skins.len();
+    let mut joints = HashSet::new();
+    for skin in &root.skins {
+        for joint in &skin.joints {
+            joints.insert(joint.value());
+        }
+    }
+    meta.bones = joints.len();
+    meta.skinned = root.nodes.iter().any(|node| node.skin.is_some());
+    for mesh in &root.meshes {
+        if let Some(name) = mesh.name.as_deref() {
+            if model::is_lod_name(name) {
+                model::push_unique(&mut meta.lods, name);
+            }
+        }
+        for primitive in &mesh.primitives {
+            for semantic in primitive.attributes.keys() {
+                if let Checked::Valid(json::mesh::Semantic::TexCoords(set)) = semantic {
+                    meta.has_uvs = true;
+                    meta.uv_sets = meta.uv_sets.max(set.saturating_add(1));
+                }
+            }
+        }
+    }
+    for node in &root.nodes {
+        if let Some(name) = node.name.as_deref() {
+            if model::is_lod_name(name) {
+                model::push_unique(&mut meta.lods, name);
+            }
+        }
+    }
+    meta.nodes = root.nodes.len();
+    meta.meshes = root.meshes.len();
+    meta
 }
 
 fn parse(data: &[u8]) -> Result<gltf::Gltf, String> {
@@ -1326,6 +1409,8 @@ mod tests {
         assert_eq!(part.vertices[1].pos, [11.0, 2.0, 0.0]);
         assert_eq!(part.vertices[2].pos, [10.0, 3.0, 0.0]);
         assert_eq!(part.vertices[0].uv, [0.25, 0.75]);
+        assert!(model.meta.has_uvs);
+        assert_eq!(model.meta.uv_sets, 1);
     }
 
     #[test]
@@ -1337,7 +1422,7 @@ mod tests {
                 "scene":0,
                 "scenes":[{{"nodes":[0]}}],
                 "nodes":[{{"mesh":0}}],
-                "materials":[{{"pbrMetallicRoughness":{{
+                "materials":[{{"name":"paint","pbrMetallicRoughness":{{
                     "baseColorFactor":[0.5,0.25,1.0,1.0],
                     "baseColorTexture":{{"index":0}}
                 }}}}],
@@ -1372,6 +1457,10 @@ mod tests {
             _ => panic!("expected bytes"),
         }
         assert_eq!(model.parts[0].vertices[1].uv, [0.5, 0.25]);
+        assert_eq!(model.meta.material_names, ["paint"]);
+        assert_eq!(model.meta.textures.len(), 1);
+        assert_eq!(model.meta.textures[0].source, "embedded");
+        assert!(model.meta.missing_textures.is_empty());
     }
 
     #[test]
@@ -1418,6 +1507,9 @@ mod tests {
         assert_eq!(model.faces, 1);
         assert_eq!(model.triangles, 1);
         assert_eq!(model.quads, None);
+        assert_eq!(model.meta.missing_textures, ["missing.png"]);
+        assert_eq!(model.meta.textures[0].source, "missing");
+        assert!(!model.meta.has_uvs);
     }
 
     #[test]

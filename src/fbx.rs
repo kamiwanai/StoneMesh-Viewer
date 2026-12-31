@@ -6,7 +6,7 @@ use fbx_rs::{
     load_with_limits, Limits, LoadOptions, Material, Matrix, Mesh, Node, Scene, VertexAttribute,
 };
 
-use crate::model::{self, Image, Model, Part, Vertex, MAX_VERTICES};
+use crate::model::{self, Image, Model, ModelMeta, Part, Vertex, MAX_VERTICES};
 
 const MAX_INPUT: usize = 256 * 1024 * 1024;
 const MAX_DECOMPRESSED: usize = 512 * 1024 * 1024;
@@ -369,6 +369,74 @@ fn emit_node(builder: &mut Builder<'_>, node: &Node, mesh: &Mesh) {
     }
 }
 
+fn collect_meta(scene: &Scene, parent: &Path) -> ModelMeta {
+    let mut meta = ModelMeta::default();
+    for material in scene.materials() {
+        model::push_unique(&mut meta.material_names, material.name());
+    }
+    for (index, tex) in scene.textures().iter().enumerate() {
+        let candidates = [
+            tex.relative_filename(),
+            tex.filename(),
+            tex.absolute_filename(),
+        ];
+        let name = candidates
+            .iter()
+            .map(|name| name.trim())
+            .find(|name| !name.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("texture_{}", index + 1));
+        if !tex.content().is_empty() {
+            model::record_texture(&mut meta, &name, "embedded", None);
+            continue;
+        }
+        let mut resolved = None;
+        for (i, candidate) in candidates.iter().enumerate() {
+            let candidate = candidate.trim();
+            if candidate.is_empty() || candidates[..i].iter().any(|seen| seen.trim() == candidate) {
+                continue;
+            }
+            if let Some(path) = model::resource(parent, candidate).filter(|path| path.is_file()) {
+                resolved = Some(path);
+                break;
+            }
+        }
+        match resolved {
+            Some(path) => model::record_texture(
+                &mut meta,
+                &name,
+                "file",
+                Some(path.to_string_lossy().into_owned()),
+            ),
+            None => model::record_texture(&mut meta, &name, "missing", None),
+        }
+    }
+    for stack in scene.animation_stacks() {
+        model::push_unique(&mut meta.animations, &stack.name);
+    }
+    meta.bones = scene.bones().len();
+    meta.skins = scene.skin_deformers().len();
+    meta.skinned = scene
+        .meshes()
+        .iter()
+        .any(|mesh| !mesh.skin_deformers().is_empty());
+    for mesh in scene.meshes() {
+        if model::is_lod_name(mesh.name()) {
+            model::push_unique(&mut meta.lods, mesh.name());
+        }
+        meta.uv_sets = meta.uv_sets.max(mesh.uv_sets().len() as u32);
+    }
+    for node in scene.nodes() {
+        if model::is_lod_name(node.name()) {
+            model::push_unique(&mut meta.lods, node.name());
+        }
+    }
+    meta.has_uvs = meta.uv_sets > 0;
+    meta.nodes = scene.nodes().len();
+    meta.meshes = scene.meshes().len();
+    meta
+}
+
 pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
     let scene = load_with_limits(data, &LoadOptions::default(), &limits())
         .or_else(|e| {
@@ -382,6 +450,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
         .map_err(|e| e.to_string())?;
     model::checkpoint()?;
     let (faces, triangles, quads) = count_polygons(&scene);
+    let meta = collect_meta(&scene, parent);
     let mut builder = Builder::new(&scene, parent);
     for node in scene.nodes() {
         let Some(mesh_index) = node.mesh() else {
@@ -402,6 +471,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
         faces,
         quads: Some(quads),
         triangles,
+        meta,
     })
 }
 
@@ -528,6 +598,15 @@ Connections: {
             Image::File(p) => assert_eq!(p, &dir.join("tex.png")),
             other => panic!("unexpected image {other:?}"),
         }
+        assert!(model
+            .meta
+            .material_names
+            .iter()
+            .any(|name| name.contains("Mat")));
+        assert_eq!(model.meta.textures.len(), 1);
+        assert_eq!(model.meta.textures[0].source, "file");
+        assert!(model.meta.missing_textures.is_empty());
+        assert!(model.meta.has_uvs);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -551,6 +630,8 @@ Connections: {
         assert_eq!(model.parts.len(), 1);
         assert_eq!(model.parts[0].vertices.len(), 6);
         assert_eq!(model.parts[0].texture, None);
+        assert_eq!(model.meta.missing_textures, ["tex.png"]);
+        assert_eq!(model.meta.textures[0].source, "missing");
         fs::remove_dir_all(dir).unwrap();
     }
 

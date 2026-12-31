@@ -1,0 +1,651 @@
+[
+  {
+    "name": "viewer_status",
+    "title": "Viewer status and model info",
+    "description": "Check StoneMesh Viewer and return full current info: state (empty/loading/ready/error), open file, folder, model stats (vertices, parts, textured_parts, faces, quads, triangles, gpu_bytes, format, file size, bounds/min/max/size/center, materials, textures with file/embedded/missing source, missing_textures, UV sets, animations, skeleton bones/skins/skinned, LOD hints, node/mesh counts, content_hash), camera, and view flags. Starts the viewer in the background on demand (auto-selects a free local port if the default one is busy).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Viewer status and model info",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "get_model_info",
+    "title": "Get current model information",
+    "description": "Return full information about the currently open model and viewer state: file path/format/size, vertex/face/quad/triangle counts, material parts, textured parts, bounds, materials, textures and missing textures, UV info, animations, skeleton info, LOD hints, content hash, camera, and view flags. Alias of viewer_status. Use it to decide which angles or details to inspect before taking screenshots.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Get current model information",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "list_models",
+    "title": "List models in a folder",
+    "description": "List supported model files (OBJ, FBX, GLB, glTF) and subfolders in a folder, sorted naturally. Omit folder to list the folder currently open in the viewer. Returns names, absolute paths, sizes, and which file is current.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Folder to list. Relative paths resolve against the MCP server working directory; absolute paths are safest."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "List models in a folder",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "open_model",
+    "title": "Open a model or folder",
+    "description": "Open a model file (OBJ/FBX/GLB/glTF) or a folder in StoneMesh Viewer and wait until the selected model is loaded. Opening a folder selects its first model; opening a model resets the camera to the default view. Returns full info: file, format, size, vertices, parts, textured_parts, faces, quads, triangles, camera.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path to a model file or a folder."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 120000,
+          "default": 20000,
+          "description": "How long to wait for loading."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Open a model or folder",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "step_model",
+    "title": "Open next/previous model in the folder",
+    "description": "Move to the next or previous model in the current folder (wraps around), wait until it loads, and return its info. Useful for quickly scanning a folder of models after open_model(folder). Resets the camera to the default view.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "delta": {
+          "type": "integer",
+          "minimum": -100000,
+          "maximum": 100000,
+          "default": 1,
+          "description": "1 = next model, -1 = previous model; larger values skip multiple models."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 120000,
+          "default": 20000,
+          "description": "How long to wait for loading."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Open next/previous model in the folder",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "set_camera",
+    "title": "Orbit the camera",
+    "description": "Rotate, pan, or zoom the orbit camera around the current model and return updated info. Use a preset (default/front/back/left/right/top/bottom) and/or yaw_deg, pitch_deg, zoom, pan_x, pan_y. Omitted fields keep their current values; reset_camera=true returns to the default framing first. The camera stays where you put it for subsequent take_screenshot calls.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "preset": {
+          "type": "string",
+          "enum": [
+            "default",
+            "front",
+            "back",
+            "left",
+            "right",
+            "top",
+            "bottom"
+          ],
+          "description": "Named orbit-camera preset. 'default' is the three-quarter view; front/back/left/right/top/bottom are axis-aligned. Explicit yaw_deg/pitch_deg override the preset angle; reset_camera=true resets pan/zoom first."
+        },
+        "yaw_deg": {
+          "type": "number",
+          "description": "Horizontal orbit angle in degrees, normalized to (-180, 180]. 0 looks at the model's +Z side, 90 at +X, 180 at -Z, -90 at -X."
+        },
+        "pitch_deg": {
+          "type": "number",
+          "description": "Vertical orbit angle in degrees, clamped to [-89.9, 89.9]. Positive looks from above, negative from below."
+        },
+        "zoom": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Zoom factor; 1 is framed to fit, larger magnifies."
+        },
+        "pan_x": {
+          "type": "number",
+          "description": "Horizontal pan in screen half-extents (0 is centered)."
+        },
+        "pan_y": {
+          "type": "number",
+          "description": "Vertical pan in screen half-extents (0 is centered)."
+        },
+        "reset_camera": {
+          "type": "boolean",
+          "description": "Reset camera to the default framing before applying other fields."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Orbit the camera",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "set_view",
+    "title": "Toggle textures and polygon edges",
+    "description": "Change the live render flags: textures=true shows textured materials, false shows neutral grey clay; edges=true overlays polygon/wireframe edges, false hides them. Returns updated info. Use grey/clay for shape inspection and edges for topology/detail checks.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "textures": {
+          "type": "boolean",
+          "description": "Show textures (true) or grey clay (false)."
+        },
+        "edges": {
+          "type": "boolean",
+          "description": "Show polygon edges (true) or hide them (false)."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Toggle textures and polygon edges",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "take_screenshot",
+    "title": "Take a low-resolution model screenshot",
+    "description": "Render a clean PNG of the current model from a chosen angle and return it as MCP image content plus metadata. Defaults to low resolution (512x512) so images stay small in the agent context. Low-resolution preset to protect the agent context window. thumb=256x256 (quick silhouette/shape check), low=512x512 (default, enough for most inspection), medium=768x768 (finer detail when needed), high=1024x1024 (only when small features must be checked). Do not use Full HD/2K unless a task truly requires it. Camera fields (preset, yaw_deg, pitch_deg, zoom, pan_x, pan_y, reset_camera) optionally move the camera before the shot and persist in the viewer; textures/edges override flags for this shot only. Pass output_path to save the PNG for later use; combine output_path with return_image=false when the image should be archived without being added to the conversation context. The clean render has no UI overlays. If the model is loading, waits up to timeout_ms.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "resolution": {
+          "type": "string",
+          "enum": [
+            "thumb",
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "low",
+          "description": "Low-resolution preset to protect the agent context window. thumb=256x256 (quick silhouette/shape check), low=512x512 (default, enough for most inspection), medium=768x768 (finer detail when needed), high=1024x1024 (only when small features must be checked). Do not use Full HD/2K unless a task truly requires it."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096,
+          "description": "Custom width; overrides resolution. If height is omitted, height=width. MCP max side is 2048 px by default."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096,
+          "description": "Custom height; overrides resolution. If width is omitted, width=height."
+        },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "default",
+            "front",
+            "back",
+            "left",
+            "right",
+            "top",
+            "bottom"
+          ],
+          "description": "Named orbit-camera preset. 'default' is the three-quarter view; front/back/left/right/top/bottom are axis-aligned. Explicit yaw_deg/pitch_deg override the preset angle; reset_camera=true resets pan/zoom first."
+        },
+        "yaw_deg": {
+          "type": "number",
+          "description": "Horizontal orbit angle in degrees, normalized to (-180, 180]. 0 looks at the model's +Z side, 90 at +X, 180 at -Z, -90 at -X."
+        },
+        "pitch_deg": {
+          "type": "number",
+          "description": "Vertical orbit angle in degrees, clamped to [-89.9, 89.9]. Positive looks from above, negative from below."
+        },
+        "zoom": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Zoom factor; 1 is framed to fit, larger magnifies."
+        },
+        "pan_x": {
+          "type": "number",
+          "description": "Horizontal pan in screen half-extents (0 is centered)."
+        },
+        "pan_y": {
+          "type": "number",
+          "description": "Vertical pan in screen half-extents (0 is centered)."
+        },
+        "reset_camera": {
+          "type": "boolean",
+          "description": "Reset camera to the default framing before applying other fields."
+        },
+        "textures": {
+          "type": "boolean",
+          "description": "Override live textures flag for this shot only (not persisted in viewer state)."
+        },
+        "edges": {
+          "type": "boolean",
+          "description": "Override live polygon edges flag for this shot only."
+        },
+        "output_path": {
+          "type": "string",
+          "description": "Where to save the PNG (absolute path recommended). Parent folders are created automatically."
+        },
+        "return_image": {
+          "type": "boolean",
+          "default": true,
+          "description": "If false, save to output_path and return only metadata (no image in context). Requires output_path."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 120000,
+          "default": 20000,
+          "description": "How long to wait if the model is still loading."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Take a low-resolution model screenshot",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "render_views",
+    "title": "Render multiple angles in one call",
+    "description": "Batch-render the current model from several angles with low-resolution defaults (512x512 per view). Use it for turntables, contact sheets, or comparing sides in one tool call. views defaults to [default, front, right, back, left, top]; items may be preset strings or objects {name, preset/yaw_deg/pitch_deg/zoom/pan_x/pan_y/reset_camera, resolution/width/height, textures, edges}. Pass output_dir to save PNGs (names are prefix+view_name+'.png'); set return_images=false with output_dir to archive many angles without adding images to the conversation context. Without return_images=false, each rendered view is returned as an MCP image. Prefer empty/simple views first and avoid max resolution.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "views": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 12,
+          "description": "Camera presets (strings) or view objects. Default: default, front, right, back, left, top.",
+          "items": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "default",
+                  "front",
+                  "back",
+                  "left",
+                  "right",
+                  "top",
+                  "bottom"
+                ]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "description": "Name used in metadata and file name."
+                  },
+                  "preset": {
+                    "type": "string",
+                    "enum": [
+                      "default",
+                      "front",
+                      "back",
+                      "left",
+                      "right",
+                      "top",
+                      "bottom"
+                    ],
+                    "description": "Named orbit-camera preset. 'default' is the three-quarter view; front/back/left/right/top/bottom are axis-aligned. Explicit yaw_deg/pitch_deg override the preset angle; reset_camera=true resets pan/zoom first."
+                  },
+                  "yaw_deg": {
+                    "type": "number",
+                    "description": "Horizontal orbit angle in degrees, normalized to (-180, 180]. 0 looks at the model's +Z side, 90 at +X, 180 at -Z, -90 at -X."
+                  },
+                  "pitch_deg": {
+                    "type": "number",
+                    "description": "Vertical orbit angle in degrees, clamped to [-89.9, 89.9]. Positive looks from above, negative from below."
+                  },
+                  "zoom": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Zoom factor; 1 is framed to fit, larger magnifies."
+                  },
+                  "pan_x": {
+                    "type": "number",
+                    "description": "Horizontal pan in screen half-extents (0 is centered)."
+                  },
+                  "pan_y": {
+                    "type": "number",
+                    "description": "Vertical pan in screen half-extents (0 is centered)."
+                  },
+                  "reset_camera": {
+                    "type": "boolean",
+                    "description": "Reset camera to the default framing before applying other fields."
+                  },
+                  "resolution": {
+                    "type": "string",
+                    "enum": [
+                      "thumb",
+                      "low",
+                      "medium",
+                      "high"
+                    ],
+                    "description": "Per-view resolution preset."
+                  },
+                  "width": {
+                    "type": "integer",
+                    "minimum": 16,
+                    "maximum": 4096
+                  },
+                  "height": {
+                    "type": "integer",
+                    "minimum": 16,
+                    "maximum": 4096
+                  },
+                  "textures": {
+                    "type": "boolean"
+                  },
+                  "edges": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              }
+            ]
+          }
+        },
+        "resolution": {
+          "type": "string",
+          "enum": [
+            "thumb",
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "low",
+          "description": "Default resolution for all views unless a view overrides it."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096,
+          "description": "Default custom width; overrides resolution for views without own size."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096,
+          "description": "Default custom height."
+        },
+        "textures": {
+          "type": "boolean",
+          "description": "Default textures flag for all views (view objects can override)."
+        },
+        "edges": {
+          "type": "boolean",
+          "description": "Default edges flag for all views (view objects can override)."
+        },
+        "output_dir": {
+          "type": "string",
+          "description": "Folder for saved PNGs. Relative paths resolve against server cwd; absolute is safest."
+        },
+        "prefix": {
+          "type": "string",
+          "default": "view_",
+          "description": "File name prefix inside output_dir."
+        },
+        "return_images": {
+          "type": "boolean",
+          "default": true,
+          "description": "If false, only save files and return metadata (no images in context). Requires output_dir."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 120000,
+          "default": 20000,
+          "description": "How long to wait if the model is still loading."
+        }
+      },
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Render multiple angles in one call",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "scan_folder",
+    "title": "Scan a folder and return model metadata",
+    "description": "Batch-scan all supported models (OBJ/FBX/GLB/glTF) in a folder sequentially through the viewer and return one JSON report per model: file name/path/format/size, content hash, geometry stats, bounds, materials, textures (including missing), UV info, animations, skeleton info, LOD hints, and full model info. Per-model load errors or timeouts are collected in failures instead of aborting the scan. Also returns duplicate_groups by content hash. Use this for indexing or sorting a model library. The viewer is left on the last opened model.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Folder to scan. Relative paths resolve against the MCP server working directory; absolute paths are safest."
+        },
+        "recursive": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also scan subfolders recursively in natural order."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 120000,
+          "default": 20000,
+          "description": "How long to wait for each model to load."
+        }
+      },
+      "required": [
+        "folder"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Scan a folder and return model metadata",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "contact_sheet",
+    "title": "Render a labeled contact sheet of a folder",
+    "description": "Render one thumbnail per model in a folder and compose a single labeled PNG grid with metadata, so an agent can review many models with one image instead of dozens of screenshots. Each tile shows the model name and basic stats; models that fail to load or render become labeled error tiles and are listed in failures without aborting the sheet. Defaults to 256x256 thumb tiles, 4 columns, and at most 64 models. Save with output_path and return_image=false to keep the sheet out of the conversation context.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "folder": {
+          "type": "string",
+          "description": "Folder to render. Relative paths resolve against the MCP server working directory; absolute paths are safest."
+        },
+        "recursive": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also include models from subfolders recursively."
+        },
+        "columns": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12,
+          "default": 4,
+          "description": "Number of tiles per row."
+        },
+        "resolution": {
+          "type": "string",
+          "enum": [
+            "thumb",
+            "low",
+            "medium",
+            "high"
+          ],
+          "default": "thumb",
+          "description": "Tile resolution preset. thumb=256x256 (default), low=512, medium=768, high=1024."
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096,
+          "description": "Custom tile width; overrides resolution and defaults height to the same value."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 4096,
+          "description": "Custom tile height; overrides resolution and defaults width to the same value."
+        },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "default",
+            "front",
+            "back",
+            "left",
+            "right",
+            "top",
+            "bottom"
+          ],
+          "default": "default",
+          "description": "Camera preset for every tile."
+        },
+        "textures": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show textures (true) or neutral grey clay (false)."
+        },
+        "edges": {
+          "type": "boolean",
+          "default": false,
+          "description": "Overlay polygon edges on every tile."
+        },
+        "max_models": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 64,
+          "description": "Maximum number of models to include; the rest are counted in skipped."
+        },
+        "output_path": {
+          "type": "string",
+          "description": "Where to save the sheet PNG (absolute path recommended). Parent folders are created automatically."
+        },
+        "return_image": {
+          "type": "boolean",
+          "default": true,
+          "description": "If false, save to output_path and return only metadata (no image in context). Requires output_path."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 120000,
+          "default": 20000,
+          "description": "How long to wait for each model to load."
+        }
+      },
+      "required": [
+        "folder"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Render a labeled contact sheet of a folder",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "check_references",
+    "title": "Check external model references",
+    "description": "Check external sidecar references of one model file without modifying anything: OBJ mtllib and MTL map_Kd textures, glTF/GLB external buffers and images, and FBX external textures. Reports each reference with kind, name, referenced_by, resolved path, and status (ok, missing, or invalid), plus summary counts and an ok flag. Use after renaming or moving assets to catch broken links.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Absolute path to a model file (OBJ, FBX, GLB, or glTF)."
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Check external model references",
+      "readOnlyHint": true,
+      "openWorldHint": false
+    }
+  },
+  {
+    "name": "close_viewer",
+    "title": "Stop the background viewer",
+    "description": "Stop the StoneMesh Viewer process if this MCP server started it. If the viewer was started externally (for example a visible window), it is left running. The next tool call that needs the viewer will start it again.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {},
+      "additionalProperties": false
+    },
+    "annotations": {
+      "title": "Stop the background viewer",
+      "readOnlyHint": false,
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": false
+    }
+  }
+]

@@ -23,6 +23,7 @@ struct Builder {
     quads: usize,
     triangles: usize,
     total_vertices: usize,
+    meta: ModelMeta,
 }
 
 pub fn load(data: &[u8], parent: &std::path::Path) -> Result<Model, String> {
@@ -69,6 +70,7 @@ impl Builder {
             quads: 0,
             triangles: 0,
             total_vertices: 0,
+            meta: ModelMeta::default(),
         }
     }
 
@@ -83,6 +85,9 @@ impl Builder {
             "mtllib" => self.load_mtl(rest, parent),
             "usemtl" => {
                 let name = unquote(rest.trim());
+                if !name.is_empty() {
+                    push_unique(&mut self.meta.material_names, name);
+                }
                 self.current_material = (!name.is_empty()).then(|| name.to_string());
             }
             _ => {}
@@ -114,6 +119,7 @@ impl Builder {
             None => 0.0,
         };
         self.uvs.push([u, 1.0 - v]);
+        self.meta.has_uvs = true;
     }
 
     fn parse_face(&mut self, rest: &str) {
@@ -231,6 +237,7 @@ impl Builder {
                     if name.is_empty() {
                         current = None;
                     } else {
+                        push_unique(&mut self.meta.material_names, name);
                         self.materials.insert(name.to_string(), Material::default());
                         current = Some(name.to_string());
                     }
@@ -244,8 +251,18 @@ impl Builder {
                 }
                 "map_Kd" => {
                     if let (Some(name), Some(path)) = (&current, parse_map(rest)) {
+                        let resolved = resource(base, &path);
+                        match &resolved {
+                            Some(file) if file.is_file() => record_texture(
+                                &mut self.meta,
+                                &path,
+                                "file",
+                                Some(file.to_string_lossy().into_owned()),
+                            ),
+                            _ => record_texture(&mut self.meta, &path, "missing", None),
+                        }
                         if let Some(material) = self.materials.get_mut(name) {
-                            material.map = resource(base, &path);
+                            material.map = resolved;
                         }
                     }
                 }
@@ -282,12 +299,15 @@ impl Builder {
             part.color = color;
             parts.push(part);
         }
+        let mut meta = self.meta;
+        meta.uv_sets = u32::from(meta.has_uvs);
         Model {
             parts,
             images,
             faces: self.faces,
             quads: Some(self.quads),
             triangles: self.triangles,
+            meta,
         }
     }
 }
@@ -582,6 +602,44 @@ f 1 2 99\nf 1 2\nf 1/x 2 3\nf 0 1 2\nf 1//7 2//7 3//7\n";
         assert!(load(b"", &dir.0).is_err());
         assert!(load(b"not an obj\nv 1 2\nf 1 2\n", &dir.0).is_err());
     }
+    #[test]
+    fn metadata_lists_materials_textures_missing_and_uv() {
+        let dir = TempDir::new("metadata");
+        dir.write("tex.png", b"png");
+        dir.write(
+            "m.mtl",
+            b"newmtl wood\nmap_Kd tex.png\nnewmtl gone\nmap_Kd absent.png\n",
+        );
+        let data = b"mtllib m.mtl\n\
+v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\n\
+usemtl wood\nf 1/1 2/1 3/1\n\
+usemtl loose\nf 1 2 3\n";
+        let model = load(data, &dir.0).unwrap();
+        assert_eq!(model.meta.material_names, ["wood", "gone", "loose"]);
+        assert!(model.meta.has_uvs);
+        assert_eq!(model.meta.uv_sets, 1);
+        let file = model
+            .meta
+            .textures
+            .iter()
+            .find(|tex| tex.name == "tex.png")
+            .unwrap();
+        assert_eq!(file.source, "file");
+        assert_eq!(
+            file.path.as_deref(),
+            Some(dir.0.join("tex.png").to_string_lossy().as_ref())
+        );
+        assert_eq!(model.meta.missing_textures, ["absent.png"]);
+        let missing = model
+            .meta
+            .textures
+            .iter()
+            .find(|tex| tex.name == "absent.png")
+            .unwrap();
+        assert_eq!(missing.source, "missing");
+        assert!(missing.path.is_none());
+    }
+
     #[test]
     fn map_relative_to_nested_mtl() {
         let temp = TempDir::new("nested");

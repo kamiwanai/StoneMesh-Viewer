@@ -63,6 +63,79 @@ pub enum Image {
     File(PathBuf),
     Bytes(Vec<u8>),
 }
+#[derive(Debug, Clone, Default)]
+pub struct TextureInfo {
+    pub name: String,
+    pub source: String,
+    pub path: Option<String>,
+}
+#[derive(Debug, Clone, Default)]
+pub struct ModelMeta {
+    pub material_names: Vec<String>,
+    pub textures: Vec<TextureInfo>,
+    pub missing_textures: Vec<String>,
+    pub has_uvs: bool,
+    pub uv_sets: u32,
+    pub animations: Vec<String>,
+    pub bones: usize,
+    pub skins: usize,
+    pub skinned: bool,
+    pub lods: Vec<String>,
+    pub nodes: usize,
+    pub meshes: usize,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub dimensions: [f32; 3],
+    pub center: [f32; 3],
+    pub content_hash: String,
+}
+pub fn push_unique(list: &mut Vec<String>, value: &str) {
+    let value = value.trim();
+    if value.is_empty() {
+        return;
+    }
+    if !list.iter().any(|existing| existing == value) {
+        list.push(value.to_owned());
+    }
+}
+pub fn record_texture(meta: &mut ModelMeta, name: &str, source: &str, path: Option<String>) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    let duplicate = meta.textures.iter().any(|existing| {
+        existing.name == name && existing.source == source && existing.path == path
+    });
+    if !duplicate {
+        meta.textures.push(TextureInfo {
+            name: name.to_owned(),
+            source: source.to_owned(),
+            path,
+        });
+    }
+    if source == "missing" {
+        push_unique(&mut meta.missing_textures, name);
+    }
+}
+pub fn is_lod_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(pos) = lower[from..].find("lod") {
+        let start = from + pos;
+        let before_ok = start == 0
+            || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let after = lower.as_bytes().get(start + 3).copied();
+        let after_ok = match after {
+            None => true,
+            Some(byte) => !byte.is_ascii_alphabetic(),
+        };
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 3;
+    }
+    false
+}
 #[derive(Debug, Default)]
 pub struct Model {
     pub parts: Vec<Part>,
@@ -70,6 +143,7 @@ pub struct Model {
     pub faces: usize,
     pub quads: Option<usize>,
     pub triangles: usize,
+    pub meta: ModelMeta,
 }
 
 pub fn resource(parent: &Path, name: &str) -> Option<PathBuf> {
@@ -162,6 +236,15 @@ mod tests {
             Some(base.join("tiles 01.png"))
         );
     }
+    #[test]
+    fn lod_names_match_common_suffixes_but_not_random_words() {
+        assert!(is_lod_name("Rock_LOD0"));
+        assert!(is_lod_name("lod"));
+        assert!(is_lod_name("tree-lod-2"));
+        assert!(!is_lod_name("lodash"));
+        assert!(!is_lod_name("model"));
+    }
+
     #[test]
     fn cancelled_jobs_stop_before_io_and_do_not_poison_next_load() {
         let token = Arc::new(AtomicBool::new(true));

@@ -76,10 +76,18 @@ pub fn list(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     };
     (sorted(files), sorted(dirs))
 }
+fn fnv1a64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in data {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
 fn parse(path: &Path) -> Result<model::Model, String> {
     let data = model::read(path, 256 << 20)?;
     let dir = path.parent().unwrap();
-    match path
+    let mut loaded = match path
         .extension()
         .unwrap_or_default()
         .to_string_lossy()
@@ -90,7 +98,9 @@ fn parse(path: &Path) -> Result<model::Model, String> {
         "fbx" => crate::fbx::load(&data, dir),
         "glb" | "gltf" => crate::gltf_loader::load(&data, dir),
         _ => Err(tr("Unknown format", "Неизвестный формат").into()),
-    }
+    }?;
+    loaded.meta.content_hash = format!("fnv1a64:{:016x}", fnv1a64(&data));
+    Ok(loaded)
 }
 struct Task {
     idx: usize,

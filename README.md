@@ -49,6 +49,86 @@ The gear icon in the top-right of the panel opens a small Settings popup:
 
 When moving to the 10th model, the 10th starts loading first, followed by the 9th and 11th. Visible thumbnails get the next priority, then the remaining neighbors in distance order. A load already in progress for a needed neighbor continues. Obsolete results are discarded. A call to a third-party decoder that has already started sometimes has to finish on its worker thread.
 
+## Agent access: local API and MCP
+
+StoneMesh Viewer can be used by coding agents (OpenCode, Codex, Claude Code, Cursor, and other MCP clients) as a model-inspection tool: open models or folders, read geometry and asset metadata (bounds, materials, textures/missing textures, UV sets, animations, skeleton, LOD hints, content hash), orbit the camera, toggle textures and polygon edges, capture clean PNG screenshots from different angles, batch-scan folders, render labeled contact sheets, and check external reference links after renames or moves.
+
+The integration has two parts:
+
+- **Built-in local HTTP API** — opt-in with `--api` (or `--headless`), bound to `127.0.0.1` only. Default port is `17865` (override with `--api-port` or `STONEMESH_API_PORT`).
+- **MCP server** — `dist\StoneMeshMcp.exe` (source: [`mcp/src/main.rs`](mcp/src/main.rs)), a small native Rust stdio server with no runtime dependencies beyond Windows and the viewer EXE. It uses about 0.5–0.7 MB of private working set while idle, starts the viewer on demand in hidden headless mode (or attaches to an already running API), stops the viewer after 60 seconds idle (`STONEMESH_IDLE_TIMEOUT`), and exits when the MCP session ends. MCP clients start it automatically when they start, so no separate service or PC-startup task is needed.
+
+```powershell
+.\dist\StoneMeshViewer.exe --api                    # visible window + API on 127.0.0.1:17865
+.\dist\StoneMeshViewer.exe --api --headless         # API only, hidden background viewer
+.\dist\StoneMeshViewer.exe --api --api-port 18000   # custom port
+.\dist\StoneMeshViewer.exe --api .\fixtures\Gallery # open a folder immediately
+```
+
+### Screenshot resolution for agents
+
+Screenshots default to **low resolution (512×512)** to keep image payloads small and avoid overflowing an agent's context window. Agents choose the detail level per shot:
+
+| `resolution` | Size | Typical use |
+|---|---|---|
+| `thumb` | 256×256 | Quick silhouette/orientation checks |
+| `low` (default) | 512×512 | Normal shape, material, and moderate detail inspection |
+| `medium` | 768×768 | Finer details after a low-res look shows where to zoom |
+| `high` | 1024×1024 | Rare close inspection |
+| custom `width`/`height` | up to 4096 px via API; MCP caps at 2048 px per side by default | Explicit aspect ratios or larger shots |
+
+MCP screenshots can also be saved with `output_path` and `return_image=false` (or `render_views` with `output_dir` and `return_images=false`, or `contact_sheet` with `output_path` and `return_image=false`) so images go to disk without entering the conversation context. The same `resolution` presets work in the HTTP API (`GET /v1/screenshot?resolution=thumb&preset=front`); avoid Full HD/2K unless actually needed. For bulk work, `scan_folder` returns per-model metadata, failures, and duplicate content hashes, while `contact_sheet` composes one labeled thumbnail grid for a folder and `check_references` validates sidecar links after renames.
+
+### MCP installation
+
+Replace `C:\Tools\StoneMesh Viewer` with the absolute path to this repository/install folder. Only the two EXEs are needed: `StoneMeshMcp.exe` and `StoneMeshViewer.exe`. Set `STONEMESH_EXE` if `StoneMeshViewer.exe` is not next to `StoneMeshMcp.exe`.
+
+**OpenCode** — add it once to the global config (or drop `--global` to write the project config):
+
+```powershell
+opencode mcp add stonemesh-viewer --global `
+  --env 'STONEMESH_EXE=C:\Tools\StoneMesh Viewer\dist\StoneMeshViewer.exe' `
+  -- 'C:\Tools\StoneMesh Viewer\dist\StoneMeshMcp.exe'
+opencode mcp list
+```
+
+OpenCode starts the MCP server with itself and reloads live; in OpenCode 2.x the entry is stored under `mcp.servers.stonemesh-viewer` in `~/.config/opencode/opencode.json`. Older OpenCode versions accept the entry directly under `mcp` — see [`mcp/README.md`](mcp/README.md) for the JSON form.
+
+**Codex CLI** — `~/.codex/config.toml` (`C:\Users\<you>\.codex\config.toml`):
+
+```toml
+[mcp_servers.stonemesh-viewer]
+command = 'C:\Tools\StoneMesh Viewer\dist\StoneMeshMcp.exe'
+env = { STONEMESH_EXE = 'C:\Tools\StoneMesh Viewer\dist\StoneMeshViewer.exe' }
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+```
+
+Full instructions, Claude Code/Claude Desktop/Cursor snippets, environment variables, MCP tool reference, HTTP API reference, and troubleshooting are in [`mcp/README.md`](mcp/README.md). Ready-to-paste agent instructions and screenshot-resolution rules are in [`mcp/AGENT_INSTRUCTIONS.md`](mcp/AGENT_INSTRUCTIONS.md).
+
+### HTTP API overview
+
+When enabled, the API lives at `http://127.0.0.1:17865` (or the chosen port):
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/health` | Check that the viewer API is alive. |
+| `GET /v1/info` | Current state, file/folder, model stats, camera, and view flags. |
+| `GET /v1/models?dir=<folder>` | List supported models and subfolders. |
+| `POST /v1/open` `{"path":"..."}` | Open a model or folder (returns `loading`; poll `/v1/info`). |
+| `POST /v1/step` `{"delta":1}` | Open the next/previous model in the current folder. |
+| `POST /v1/camera` | Set `preset`, `yaw_deg`, `pitch_deg`, `zoom`, `pan_x`, `pan_y`, `reset_camera`. |
+| `POST /v1/view` | Set `textures` and/or `edges` for the live view. |
+| `GET/POST /v1/screenshot` | Return a clean PNG (`resolution`/`width`/`height`/camera/flags), or save it and return JSON when `save` is given. |
+| `POST /v1/check_references` `{"path":"..."}` | Check external references (OBJ mtllib/MTL textures, glTF/GLB buffers/images, FBX textures) and report ok/missing/invalid. |
+
+```powershell
+curl.exe http://127.0.0.1:17865/v1/health
+curl.exe -s -X POST http://127.0.0.1:17865/v1/open -H "Content-Type: application/json" -d '{"path":"D:\\Models\\Amphora.obj"}'
+curl.exe -s -o thumb.png "http://127.0.0.1:17865/v1/screenshot?resolution=thumb&preset=front"
+curl.exe -s -o low.png "http://127.0.0.1:17865/v1/screenshot?preset=default"
+```
+
 ## Registration and removal
 
 If you have the source tree, you can add StoneMesh Viewer to the **Open with** list and add a separate **Open in StoneMesh Viewer** entry to the context menu for the current user. Place the EXE in `dist` and run the needed PowerShell command from the project root.
@@ -77,6 +157,7 @@ cargo +stable-x86_64-pc-windows-gnu test --release --locked
 cargo +stable-x86_64-pc-windows-gnu build --release --locked
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item .\target\release\StoneMeshViewer.exe .\dist\StoneMeshViewer.exe
+Copy-Item .\target\release\StoneMeshMcp.exe .\dist\StoneMeshMcp.exe
 ```
 
 An icon in ten sizes, version information, and third-party notices are embedded into the EXE. The finished `assets/StoneMeshViewer.ico` is included in the repository. To recreate it from `assets/232.png`, run `.\tools\Make-Icon.ps1` before building.
@@ -89,6 +170,6 @@ UI checks require Python and Pillow. Run `python tools/samples.py`, then `python
 - FBX support is limited to what fbx-rs can do. For some non-ASCII properties, a metadata copy is reparsed with characters replaced. Dedicated texture filename nodes are preserved. Concave OBJ polygons may display inaccurately. Quantized coordinates and UVs (`KHR_mesh_quantization`), base texture transforms (`KHR_texture_transform`), and WebP (`EXT_texture_webp`) are supported. Draco and Meshopt are not supported.
 - Model limit is 256 MiB and 12 million vertices after expansion. Above the limit, OBJ/FBX geometry may be incomplete or loading may fail. External resources are resolved through relative local paths. The WebP decoder is built in. Other image formats use Windows WIC codecs. Per-image limits are 64 MiB of input and 70 million pixels. On load, the longest side is scaled down to 2048 pixels. A missing texture leaves the geometry visible.
 - Four loader threads. Two are reserved for the selected model, including repeated navigation during loading. The others prepare neighbors and thumbnails. The ready-scene cache is limited to 32 entries and 512 MiB, estimated from buffer and texture sizes. Temporary decoder and driver memory and up to 256 thumbnails are accounted for separately. Directory reads and sorting are synchronous. Very large directories or models, or slow storage, may cause delays.
-- The app does not modify model files; Delete only moves the current model to the Recycle Bin after confirmation. Untrusted files still carry parser bugs and resource exhaustion risks. There is no per-file process isolation.
+- The app does not modify model files; Delete only moves the current model to the Recycle Bin after confirmation. Untrusted files still carry parser bugs and resource exhaustion risks. There is no per-file process isolation. The HTTP API is enabled only with `--api`/`--headless`, listens on `127.0.0.1` without authentication, and is intended for local agent tools only.
 
 Dependency licenses are listed in [THIRD-PARTY.txt](THIRD-PARTY.txt).

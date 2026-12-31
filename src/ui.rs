@@ -1,6 +1,8 @@
 use crate::{
+    api::{self, ApiServer},
     graphics::{Camera, Renderer, SIDE},
     i18n::Lang,
+    json::Json,
     library::*,
     settings,
     settings_ui::{self, CHANGED},
@@ -211,7 +213,602 @@ struct View {
     font: HFONT,
     lang: Lang,
 }
+fn json_number(value: f32) -> Json {
+    Json::Num((value as f64 * 1000.0).round() / 1000.0)
+}
+
+fn json_precise(value: f32) -> Json {
+    Json::Num((value as f64 * 1_000_000.0).round() / 1_000_000.0)
+}
+
+fn json_vec3(value: [f32; 3]) -> Json {
+    Json::Arr(value.iter().map(|number| json_precise(*number)).collect())
+}
+
+fn json_strings(values: &[String]) -> Json {
+    Json::Arr(values.iter().cloned().map(Json::Str).collect())
+}
+
+fn camera_json(camera: &Camera) -> Json {
+    Json::Obj(vec![
+        ("yaw_deg".into(), json_number(camera.yaw.to_degrees())),
+        ("pitch_deg".into(), json_number(camera.pitch.to_degrees())),
+        ("zoom".into(), json_number(camera.zoom)),
+        ("pan_x".into(), json_number(camera.x)),
+        ("pan_y".into(), json_number(camera.y)),
+    ])
+}
+
+fn extension(path: &Path) -> String {
+    path.extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_lowercase()
+}
+
+fn supported_model(path: &Path) -> bool {
+    matches!(extension(path).as_str(), "obj" | "fbx" | "glb" | "gltf")
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let normalize = |path: &Path| {
+        path.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+    };
+    !b.as_os_str().is_empty() && normalize(a) == normalize(b)
+}
+
+fn json_file(path: &Path, index: usize, count: usize) -> Json {
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    Json::Obj(vec![
+        ("name".into(), Json::Str(name(path))),
+        (
+            "path".into(),
+            Json::Str(path.to_string_lossy().into_owned()),
+        ),
+        ("index".into(), Json::Num(index as f64)),
+        ("count".into(), Json::Num(count as f64)),
+        ("format".into(), Json::Str(extension(path))),
+        ("size_bytes".into(), Json::Num(size as f64)),
+    ])
+}
+
 impl View {
+    fn info_json(&self) -> Json {
+        let (state, error) = match self.lib.get(self.idx) {
+            Some(Ok(_)) => ("ready", Json::Null),
+            Some(Err(message)) => ("error", Json::Str(message.clone())),
+            None if self.lib.files.is_empty() => ("empty", Json::Null),
+            None => ("loading", Json::Null),
+        };
+        let current = self.lib.files.get(self.idx);
+        let file = current
+            .map(|path| json_file(path, self.idx, self.lib.files.len()))
+            .unwrap_or(Json::Null);
+        let model = match (self.lib.get(self.idx), current) {
+            (Some(Ok(scene)), Some(path)) => {
+                let meta = &scene.meta;
+                let textures = meta
+                    .textures
+                    .iter()
+                    .map(|texture| {
+                        Json::Obj(vec![
+                            ("name".into(), Json::Str(texture.name.clone())),
+                            ("source".into(), Json::Str(texture.source.clone())),
+                            (
+                                "path".into(),
+                                texture
+                                    .path
+                                    .as_ref()
+                                    .map(|path| Json::Str(path.clone()))
+                                    .unwrap_or(Json::Null),
+                            ),
+                        ])
+                    })
+                    .collect();
+                Json::Obj(vec![
+                    ("format".into(), Json::Str(extension(path))),
+                    (
+                        "file_size_bytes".into(),
+                        Json::Num(std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) as f64),
+                    ),
+                    ("vertices".into(), Json::Num(scene.vertices as f64)),
+                    ("parts".into(), Json::Num(scene.parts as f64)),
+                    (
+                        "textured_parts".into(),
+                        Json::Num(scene.textured_parts as f64),
+                    ),
+                    ("faces".into(), Json::Num(scene.faces as f64)),
+                    (
+                        "quads".into(),
+                        scene
+                            .quads
+                            .map(|quads| Json::Num(quads as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("triangles".into(), Json::Num(scene.triangles as f64)),
+                    ("gpu_bytes".into(), Json::Num(scene.bytes as f64)),
+                    (
+                        "bounds".into(),
+                        Json::Obj(vec![
+                            ("min".into(), json_vec3(meta.bounds_min)),
+                            ("max".into(), json_vec3(meta.bounds_max)),
+                            ("size".into(), json_vec3(meta.dimensions)),
+                            ("center".into(), json_vec3(meta.center)),
+                        ]),
+                    ),
+                    ("materials".into(), json_strings(&meta.material_names)),
+                    ("textures".into(), Json::Arr(textures)),
+                    ("missing_textures".into(), json_strings(&meta.missing_textures)),
+                    (
+                        "uv".into(),
+                        Json::Obj(vec![
+                            ("has_uvs".into(), Json::Bool(meta.has_uvs)),
+                            ("sets".into(), Json::Num(meta.uv_sets as f64)),
+                        ]),
+                    ),
+                    ("animations".into(), json_strings(&meta.animations)),
+                    (
+                        "skeleton".into(),
+                        Json::Obj(vec![
+                            ("bones".into(), Json::Num(meta.bones as f64)),
+                            ("skins".into(), Json::Num(meta.skins as f64)),
+                            ("skinned".into(), Json::Bool(meta.skinned)),
+                        ]),
+                    ),
+                    ("lods".into(), json_strings(&meta.lods)),
+                    ("nodes".into(), Json::Num(meta.nodes as f64)),
+                    ("meshes".into(), Json::Num(meta.meshes as f64)),
+                    (
+                        "content_hash".into(),
+                        if meta.content_hash.is_empty() {
+                            Json::Null
+                        } else {
+                            Json::Str(meta.content_hash.clone())
+                        },
+                    ),
+                ])
+            }
+            _ => Json::Null,
+        };
+        Json::Obj(vec![
+            ("app".into(), Json::Str("StoneMesh Viewer".into())),
+            ("version".into(), Json::Str(api::VERSION.into())),
+            ("state".into(), Json::Str(state.into())),
+            ("error".into(), error),
+            ("file".into(), file),
+            (
+                "directory".into(),
+                if self.dir.as_os_str().is_empty() {
+                    Json::Null
+                } else {
+                    Json::Str(self.dir.to_string_lossy().into_owned())
+                },
+            ),
+            ("file_count".into(), Json::Num(self.lib.files.len() as f64)),
+            ("model".into(), model),
+            ("camera".into(), camera_json(&self.cam)),
+            (
+                "view".into(),
+                Json::Obj(vec![
+                    ("textures".into(), Json::Bool(self.textures)),
+                    ("edges".into(), Json::Bool(self.edges)),
+                ]),
+            ),
+        ])
+    }
+
+    fn api_models(&self, request: &api::Request) -> api::Response {
+        let raw_dir = request
+            .query("dir")
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let dir = match raw_dir {
+            Some(raw) => std::path::absolute(Path::new(raw)).unwrap_or_else(|_| PathBuf::from(raw)),
+            None if !self.dir.as_os_str().is_empty() => self.dir.clone(),
+            None => {
+                return api::Response::error(
+                    400,
+                    "no_directory",
+                    "no folder is open; pass ?dir=<absolute path>",
+                )
+            }
+        };
+        if !dir.is_dir() {
+            return api::Response::error(
+                404,
+                "directory_not_found",
+                format!("folder not found: {}", dir.display()),
+            );
+        }
+        let (files, dirs) = list(&dir);
+        let current = same_path(&dir, &self.dir);
+        let count = files.len();
+        let file_items: Vec<Json> = files
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                Json::Obj(vec![
+                    ("name".into(), Json::Str(name(&path))),
+                    (
+                        "path".into(),
+                        Json::Str(path.to_string_lossy().into_owned()),
+                    ),
+                    ("size_bytes".into(), Json::Num(size as f64)),
+                    ("current".into(), Json::Bool(current && i == self.idx)),
+                ])
+            })
+            .collect();
+        let dir_items: Vec<Json> = dirs
+            .into_iter()
+            .map(|path| {
+                Json::Obj(vec![
+                    ("name".into(), Json::Str(name(&path))),
+                    (
+                        "path".into(),
+                        Json::Str(path.to_string_lossy().into_owned()),
+                    ),
+                ])
+            })
+            .collect();
+        let value = Json::Obj(vec![
+            (
+                "directory".into(),
+                Json::Str(dir.to_string_lossy().into_owned()),
+            ),
+            ("current".into(), Json::Bool(current)),
+            (
+                "current_index".into(),
+                if current {
+                    Json::Num(self.idx as f64)
+                } else {
+                    Json::Null
+                },
+            ),
+            ("count".into(), Json::Num(count as f64)),
+            ("files".into(), Json::Arr(file_items)),
+            ("directories".into(), Json::Arr(dir_items)),
+        ]);
+        api::Response::json(200, &value)
+    }
+
+    fn api_open(&mut self, request: &api::Request) -> (api::Response, bool) {
+        let body = match request.json() {
+            Ok(body) => body,
+            Err(response) => return (response, false),
+        };
+        let Some(raw) = body
+            .get("path")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            return (
+                api::Response::error(400, "bad_request", "path is required"),
+                false,
+            );
+        };
+        let path = std::path::absolute(Path::new(raw)).unwrap_or_else(|_| PathBuf::from(raw));
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return (
+                    api::Response::error(
+                        404,
+                        "path_not_found",
+                        format!("{}: {error}", path.display()),
+                    ),
+                    false,
+                )
+            }
+        };
+        if !metadata.is_dir() && !(metadata.is_file() && supported_model(&path)) {
+            return (
+                api::Response::error(
+                    400,
+                    "unsupported_path",
+                    "path must be an OBJ, FBX, GLB, or glTF file, or a folder",
+                ),
+                false,
+            );
+        }
+        unsafe { self.folder(path) };
+        (api::Response::json(200, &self.info_json()), true)
+    }
+
+    fn api_step(&mut self, request: &api::Request) -> (api::Response, bool) {
+        let body = match request.json() {
+            Ok(body) => body,
+            Err(response) => return (response, false),
+        };
+        let delta = match body.get("delta") {
+            None | Some(Json::Null) => 1,
+            Some(value) => match value.as_i64() {
+                Some(delta) => delta,
+                None => {
+                    return (
+                        api::Response::error(400, "bad_request", "delta must be an integer"),
+                        false,
+                    )
+                }
+            },
+        };
+        if self.lib.files.is_empty() {
+            return (
+                api::Response::error(409, "no_models", "the current folder has no models"),
+                false,
+            );
+        }
+        if delta != 0 {
+            let count = self.lib.files.len() as i64;
+            let target = (self.idx as i64 + delta).rem_euclid(count) as usize;
+            unsafe { self.select(target, if delta < 0 { -1 } else { 1 }) };
+        }
+        (api::Response::json(200, &self.info_json()), delta != 0)
+    }
+
+    fn api_camera(&mut self, request: &api::Request) -> (api::Response, bool) {
+        let body = match request.json() {
+            Ok(body) => body,
+            Err(response) => return (response, false),
+        };
+        let patch = match api::CameraPatch::from_json(&body) {
+            Ok(patch) => patch,
+            Err(error) => return (api::Response::error(400, "bad_request", error), false),
+        };
+        let changed = patch.apply(&mut self.cam);
+        (api::Response::json(200, &self.info_json()), changed)
+    }
+
+    fn api_view(&mut self, request: &api::Request) -> (api::Response, bool) {
+        let body = match request.json() {
+            Ok(body) => body,
+            Err(response) => return (response, false),
+        };
+        let mut changed = false;
+        for (key, slot) in [("textures", &mut self.textures), ("edges", &mut self.edges)] {
+            match body.get(key) {
+                None | Some(Json::Null) => {}
+                Some(Json::Bool(value)) => {
+                    changed |= *slot != *value;
+                    *slot = *value;
+                }
+                Some(_) => {
+                    return (
+                        api::Response::error(
+                            400,
+                            "bad_request",
+                            format!("{key} must be true or false"),
+                        ),
+                        false,
+                    )
+                }
+            }
+        }
+        (api::Response::json(200, &self.info_json()), changed)
+    }
+
+    fn api_check_references(&self, request: &api::Request) -> (api::Response, bool) {
+        let body = match request.json() {
+            Ok(body) => body,
+            Err(response) => return (response, false),
+        };
+        let Some(raw) = body
+            .get("path")
+            .and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+        else {
+            return (
+                api::Response::error(400, "bad_request", "path is required"),
+                false,
+            );
+        };
+        let path = std::path::absolute(Path::new(raw)).unwrap_or_else(|_| PathBuf::from(raw));
+        if !path.is_file() {
+            return (
+                api::Response::error(
+                    404,
+                    "path_not_found",
+                    format!("file not found: {}", path.display()),
+                ),
+                false,
+            );
+        }
+        match crate::refs::check(&path) {
+            Ok(value) => (api::Response::json(200, &value), false),
+            Err(error) => (
+                api::Response::error(422, "reference_check_error", error),
+                false,
+            ),
+        }
+    }
+
+    fn api_screenshot(
+        &mut self,
+        request: &api::Request,
+        query: bool,
+        renderer: &mut Renderer,
+    ) -> (api::Response, bool) {
+        let options = if query {
+            api::ShotOptions::from_query(&request.query)
+        } else {
+            match request.json() {
+                Ok(body) => api::ShotOptions::from_json(&body),
+                Err(response) => return (response, false),
+            }
+        };
+        let options = match options {
+            Ok(options) => options,
+            Err(error) => return (api::Response::error(400, "bad_request", error), false),
+        };
+        let redraw = options.camera.apply(&mut self.cam);
+        let (w, h) = (options.width, options.height);
+        let textured = options.textures.unwrap_or(self.textures);
+        let edges = options.edges.unwrap_or(self.edges);
+        let rgba = {
+            let scene = match self.lib.get(self.idx) {
+                Some(Ok(scene)) => scene,
+                Some(Err(error)) => {
+                    return (
+                        api::Response::error(422, "model_error", error.clone()),
+                        redraw,
+                    )
+                }
+                None if self.lib.files.is_empty() => {
+                    return (
+                        api::Response::error(409, "no_model", "open a model first"),
+                        redraw,
+                    )
+                }
+                None => {
+                    return (
+                        api::Response::error(
+                            409,
+                            "model_loading",
+                            "the model is still loading; retry the screenshot",
+                        ),
+                        redraw,
+                    )
+                }
+            };
+            match unsafe { renderer.snapshot((w, h), scene, self.cam, textured, edges) } {
+                Ok(rgba) => rgba,
+                Err(error) => {
+                    return (
+                        api::Response::error(
+                            500,
+                            "render_error",
+                            format!("could not render screenshot: {error}"),
+                        ),
+                        redraw,
+                    )
+                }
+            }
+        };
+        let png = match unsafe { crate::graphics::encode_png(w, h, &rgba) } {
+            Ok(png) => png,
+            Err(error) => {
+                return (
+                    api::Response::error(
+                        500,
+                        "render_error",
+                        format!("could not encode PNG: {error}"),
+                    ),
+                    redraw,
+                )
+            }
+        };
+        if let Some(save) = options.save {
+            let path =
+                std::path::absolute(Path::new(&save)).unwrap_or_else(|_| PathBuf::from(&save));
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    return (
+                        api::Response::error(
+                            500,
+                            "io_error",
+                            format!("could not create {}: {error}", parent.display()),
+                        ),
+                        redraw,
+                    );
+                }
+            }
+            if let Err(error) = std::fs::write(&path, &png) {
+                return (
+                    api::Response::error(
+                        500,
+                        "io_error",
+                        format!("could not write {}: {error}", path.display()),
+                    ),
+                    redraw,
+                );
+            }
+            let value = Json::Obj(vec![
+                (
+                    "saved".into(),
+                    Json::Str(path.to_string_lossy().into_owned()),
+                ),
+                ("width".into(), Json::Num(w as f64)),
+                ("height".into(), Json::Num(h as f64)),
+                ("bytes".into(), Json::Num(png.len() as f64)),
+                ("mime_type".into(), Json::Str("image/png".into())),
+                ("info".into(), self.info_json()),
+            ]);
+            (api::Response::json(200, &value), redraw)
+        } else {
+            (api::Response::png(png), redraw)
+        }
+    }
+
+    fn api_handle(
+        &mut self,
+        request: &api::Request,
+        renderer: &mut Renderer,
+    ) -> (api::Response, bool) {
+        let method = request.method.as_str();
+        let path = if request.path.len() > 1 {
+            request.path.trim_end_matches('/')
+        } else {
+            request.path.as_str()
+        };
+        match (method, path) {
+            ("GET", "/health" | "/v1/health") => {
+                let value = Json::Obj(vec![
+                    ("ok".into(), Json::Bool(true)),
+                    ("app".into(), Json::Str("StoneMesh Viewer".into())),
+                    ("version".into(), Json::Str(api::VERSION.into())),
+                    ("api_version".into(), Json::Num(1.)),
+                    ("pid".into(), Json::Num(std::process::id() as f64)),
+                ]);
+                (api::Response::json(200, &value), false)
+            }
+            ("GET", "/v1/info") => (api::Response::json(200, &self.info_json()), false),
+            ("GET", "/v1/models") => (self.api_models(request), false),
+            ("POST", "/v1/open") => self.api_open(request),
+            ("POST", "/v1/step") => self.api_step(request),
+            ("POST", "/v1/camera") => self.api_camera(request),
+            ("POST", "/v1/view") => self.api_view(request),
+            ("GET" | "POST", "/v1/screenshot") => {
+                self.api_screenshot(request, method == "GET", renderer)
+            }
+            ("POST", "/v1/check_references") => self.api_check_references(request),
+            _ if matches!(
+                path,
+                "/health"
+                    | "/v1/health"
+                    | "/v1/info"
+                    | "/v1/models"
+                    | "/v1/open"
+                    | "/v1/step"
+                    | "/v1/camera"
+                    | "/v1/view"
+                    | "/v1/screenshot"
+                    | "/v1/check_references"
+            ) =>
+            {
+                (
+                    api::Response::error(
+                        405,
+                        "method_not_allowed",
+                        format!("{method} is not allowed for {path}"),
+                    ),
+                    false,
+                )
+            }
+            _ => (
+                api::Response::error(404, "not_found", format!("unknown endpoint: {path}")),
+                false,
+            ),
+        }
+    }
+
     fn visible(&self) -> std::ops::Range<usize> {
         self.start..if self.panel {
             self.start + ((self.w + TILE - 1) / TILE) as usize
@@ -798,7 +1395,61 @@ impl View {
         true
     }
 }
-pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
+unsafe fn serve_api_calls(server: &ApiServer, view: &mut View, renderer: &mut Renderer) -> bool {
+    let mut redraw = false;
+    while let Ok(call) = server.try_recv() {
+        let (response, changed) = view.api_handle(&call.request, renderer);
+        redraw |= changed;
+        let _ = call.reply.send(response);
+    }
+    redraw
+}
+
+unsafe fn draw_view(renderer: &mut Renderer, view: &mut View) -> Result<()> {
+    let mut r = RECT::default();
+    GetClientRect(view.hwnd, &mut r)?;
+    if r.right <= 0 || r.bottom <= 0 {
+        return Ok(());
+    }
+    if view.w != r.right {
+        view.w = r.right;
+        view.plan()
+    }
+    view.h = r.bottom;
+    let item = view.lib.get(view.idx);
+    let scene = item.and_then(|s| s.as_ref().ok());
+    renderer.draw(
+        (view.w as _, view.h as _),
+        scene,
+        view.cam,
+        view.textures,
+        view.edges,
+        |dc| view.paint(dc),
+    )?;
+    if item.is_some() {
+        if let Some((start, hit)) = view.pending.take() {
+            if view.trace {
+                eprintln!(
+                    "shown {} {} {} {:.3} {} {}",
+                    view.epoch.elapsed().as_micros(),
+                    view.idx,
+                    hit,
+                    start.elapsed().as_secs_f64() * 1000.,
+                    scene.is_some(),
+                    view.lib.bytes
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+pub unsafe fn run(
+    hwnd: HWND,
+    path: Option<PathBuf>,
+    api_port: Option<u16>,
+    headless: bool,
+) -> Result<()> {
     let epoch = Instant::now();
     let mut renderer = Renderer::new(hwnd)?;
     let saved = settings::get();
@@ -830,26 +1481,50 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
         font: CreateFontW(-17, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")),
         lang: Lang::current(),
     };
-    view.toggle();
-    let fg = GetForegroundWindow();
-    let fg_thread = if fg.is_invalid() {
-        0
-    } else {
-        GetWindowThreadProcessId(fg, None)
+    if !headless {
+        view.toggle();
+        let fg = GetForegroundWindow();
+        let fg_thread = if fg.is_invalid() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let thread = GetCurrentThreadId();
+        if fg_thread != 0 && fg_thread != thread {
+            let _ = AttachThreadInput(thread, fg_thread, true);
+        }
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        if fg_thread != 0 && fg_thread != thread {
+            let _ = AttachThreadInput(thread, fg_thread, false);
+        }
+    }
+    if let Some(path) = path {
+        view.folder(path);
+    }
+    let api_server = match api_port {
+        Some(port) => {
+            Some(ApiServer::start(hwnd, port).map_err(|error| Error::new(E_FAIL, error))?)
+        }
+        None => None,
     };
-    let thread = GetCurrentThreadId();
-    if fg_thread != 0 && fg_thread != thread {
-        let _ = AttachThreadInput(thread, fg_thread, true);
-    }
-    let _ = BringWindowToTop(hwnd);
-    let _ = SetForegroundWindow(hwnd);
-    let _ = SetFocus(hwnd);
-    if fg_thread != 0 && fg_thread != thread {
-        let _ = AttachThreadInput(thread, fg_thread, false);
-    }
-    view.folder(path);
     let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+    loop {
+        let mut api_redraw = false;
+        if let Some(server) = &api_server {
+            api_redraw = serve_api_calls(server, &mut view, &mut renderer);
+        }
+        if api_redraw && !headless {
+            draw_view(&mut renderer, &mut view)?;
+        }
+        let got = GetMessageW(&mut msg, None, 0, 0);
+        if got.0 <= 0 {
+            break;
+        }
+        if msg.message == api::WAKE {
+            continue;
+        }
         if !view.event(&msg) {
             continue;
         }
@@ -863,40 +1538,8 @@ pub unsafe fn run(hwnd: HWND, path: PathBuf) -> Result<()> {
                 continue;
             }
         }
-        let mut r = RECT::default();
-        GetClientRect(hwnd, &mut r)?;
-        if r.right <= 0 || r.bottom <= 0 {
-            continue;
-        }
-        if view.w != r.right {
-            view.w = r.right;
-            view.plan()
-        }
-        view.h = r.bottom;
-        let item = view.lib.get(view.idx);
-        let scene = item.and_then(|s| s.as_ref().ok());
-        renderer.draw(
-            (view.w as _, view.h as _),
-            scene,
-            view.cam,
-            view.textures,
-            view.edges,
-            |dc| view.paint(dc),
-        )?;
-        if item.is_some() {
-            if let Some((start, hit)) = view.pending.take() {
-                if view.trace {
-                    eprintln!(
-                        "shown {} {} {} {:.3} {} {}",
-                        epoch.elapsed().as_micros(),
-                        view.idx,
-                        hit,
-                        start.elapsed().as_secs_f64() * 1000.,
-                        scene.is_some(),
-                        view.lib.bytes
-                    )
-                }
-            }
+        if !headless {
+            draw_view(&mut renderer, &mut view)?;
         }
     }
     let _ = DeleteObject(view.font);

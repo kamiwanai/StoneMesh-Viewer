@@ -11,7 +11,7 @@ use windows::{
             Gdi::{GdiFlush, HDC},
             Imaging::*,
         },
-        System::Com::*,
+        System::Com::{StructuredStorage::CreateStreamOnHGlobal, *},
     },
 };
 
@@ -42,7 +42,11 @@ pub struct Scene {
     pub faces: usize,
     pub quads: Option<usize>,
     pub triangles: usize,
+    pub vertices: usize,
+    pub parts: usize,
+    pub textured_parts: usize,
     pub fit: f32,
+    pub meta: ModelMeta,
 }
 #[derive(Clone, Copy)]
 pub struct Camera {
@@ -249,26 +253,16 @@ impl Renderer {
         self.size = (w, h);
         Ok(())
     }
-    pub unsafe fn draw(
-        &mut self,
+    unsafe fn render_scene(
+        &self,
         (w, h): (u32, u32),
+        rt: &ID3D11RenderTargetView,
+        ds: &ID3D11DepthStencilView,
         scene: Option<&Scene>,
         cam: Camera,
         textured: bool,
         edges: bool,
-        paint: impl FnOnce(HDC),
-    ) -> Result<()> {
-        if self.size != (w, h) || self.targets.is_none() {
-            self.resize(w, h)?;
-        }
-        let Targets {
-            rt,
-            ds,
-            color,
-            back,
-        } = self.targets.as_mut().unwrap();
-        let rt = &*rt;
-        let ds = &*ds;
+    ) {
         let ctx = &self.ctx;
         ctx.OMSetRenderTargets(Some(&[Some(rt.clone())]), ds);
         ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -309,7 +303,29 @@ impl Renderer {
             ctx.IASetVertexBuffers(0, 1, Some(&None), Some(&0), Some(&0));
         }
         ctx.OMSetRenderTargets(None, None);
-        ctx.CopyResource(&*back, &*color);
+    }
+
+    pub unsafe fn draw(
+        &mut self,
+        (w, h): (u32, u32),
+        scene: Option<&Scene>,
+        cam: Camera,
+        textured: bool,
+        edges: bool,
+        paint: impl FnOnce(HDC),
+    ) -> Result<()> {
+        if self.size != (w, h) || self.targets.is_none() {
+            self.resize(w, h)?;
+        }
+        let Targets {
+            rt,
+            ds,
+            color,
+            back,
+        } = self.targets.as_ref().unwrap();
+        self.render_scene((w, h), rt, ds, scene, cam, textured, edges);
+        let ctx = &self.ctx;
+        ctx.CopyResource(back, color);
         {
             let surface: IDXGISurface1 = self.swap.GetBuffer(0)?;
             let dc = surface.GetDC(false)?;
@@ -319,6 +335,76 @@ impl Renderer {
             surface.ReleaseDC(None)?;
         }
         self.swap.Present(0, DXGI_PRESENT(0)).ok()
+    }
+
+    // Renders the current scene into an offscreen RGBA8 target of any size.
+    // The image contains only the model viewport, without UI overlays.
+    pub unsafe fn snapshot(
+        &self,
+        (w, h): (u32, u32),
+        scene: &Scene,
+        cam: Camera,
+        textured: bool,
+        edges: bool,
+    ) -> Result<Vec<u8>> {
+        let mut color = None;
+        self.device.CreateTexture2D(
+            &tex_desc(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET),
+            None,
+            Some(&mut color),
+        )?;
+        let color = color.unwrap();
+        let mut rt = None;
+        self.device
+            .CreateRenderTargetView(&color, None, Some(&mut rt))?;
+        let mut depth = None;
+        self.device.CreateTexture2D(
+            &tex_desc(
+                w,
+                h,
+                DXGI_FORMAT_D24_UNORM_S8_UINT,
+                D3D11_BIND_DEPTH_STENCIL,
+            ),
+            None,
+            Some(&mut depth),
+        )?;
+        let mut ds = None;
+        self.device
+            .CreateDepthStencilView(depth.as_ref().unwrap(), None, Some(&mut ds))?;
+        let mut desc = tex_desc(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+        let mut staging = None;
+        self.device
+            .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.unwrap();
+        self.render_scene(
+            (w, h),
+            rt.as_ref().unwrap(),
+            ds.as_ref().unwrap(),
+            Some(scene),
+            cam,
+            textured,
+            edges,
+        );
+        self.ctx.CopyResource(&staging, &color);
+        self.ctx.Flush();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let row = w as usize * 4;
+        let mut pixels = vec![0u8; row * h as usize];
+        let src = mapped.pData.cast::<u8>();
+        for y in 0..h as usize {
+            std::ptr::copy_nonoverlapping(
+                src.add(y * mapped.RowPitch as usize),
+                pixels.as_mut_ptr().add(y * row),
+                row,
+            );
+        }
+        self.ctx.Unmap(&staging, 0);
+        Ok(pixels)
     }
 }
 fn sample() -> DXGI_SAMPLE_DESC {
@@ -444,6 +530,14 @@ pub fn normalize(m: &mut Model) -> std::result::Result<f32, String> {
     if span < 1e-30 {
         return Err(tr("Empty geometry", "Пустая геометрия").into());
     }
+    m.meta.bounds_min = lo;
+    m.meta.bounds_max = hi;
+    m.meta.dimensions = [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]];
+    m.meta.center = [
+        (lo[0] + hi[0]) * 0.5,
+        (lo[1] + hi[1]) * 0.5,
+        (lo[2] + hi[2]) * 0.5,
+    ];
     for (idx, v) in m.parts.iter_mut().flat_map(|p| &mut p.vertices).enumerate() {
         if idx % 16384 == 0 {
             checkpoint()?;
@@ -463,6 +557,7 @@ pub unsafe fn upload(
     stale: impl Fn() -> bool,
 ) -> std::result::Result<Scene, String> {
     let mut bytes = 0;
+    let meta = m.meta;
     let mut maps = Vec::new();
     for img in m.images.into_iter().take(128) {
         if stale() {
@@ -485,7 +580,9 @@ pub unsafe fn upload(
         maps.push(view);
     }
     let mut batches = Vec::new();
+    let mut vertices = 0;
     for part in m.parts {
+        vertices += part.vertices.len();
         let n = part.vertices.len() * size_of::<Vertex>();
         bytes += n;
         if stale() {
@@ -513,14 +610,80 @@ pub unsafe fn upload(
             map: part.texture.and_then(|i| maps.get(i)?.clone()),
         });
     }
+    let textured_parts = batches.iter().filter(|b| b.map.is_some()).count();
+    let parts = batches.len();
     Ok(Scene {
         batches,
         bytes,
         faces: m.faces,
         quads: m.quads,
         triangles: m.triangles,
+        vertices,
+        parts,
+        textured_parts,
         fit,
+        meta,
     })
+}
+
+// Encodes top-down RGBA pixels as PNG through the built-in Windows WIC codec.
+pub unsafe fn encode_png(w: u32, h: u32, pixels: &[u8]) -> Result<Vec<u8>> {
+    if w == 0 || h == 0 || pixels.len() != (w as usize * h as usize * 4) {
+        return Err(E_INVALIDARG.into());
+    }
+    let factory: IWICImagingFactory =
+        CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let stream = factory.CreateStream()?;
+    let memory = CreateStreamOnHGlobal(None, TRUE)?;
+    stream.InitializeFromIStream(&memory)?;
+    let encoder = factory.CreateEncoder(&GUID_ContainerFormatPng, null())?;
+    encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+    let (mut frame, mut bag) = (None, None);
+    encoder.CreateNewFrame(&mut frame, &mut bag)?;
+    let frame = frame.unwrap();
+    frame.Initialize(None::<&windows::Win32::System::Com::StructuredStorage::IPropertyBag2>)?;
+    frame.SetSize(w, h)?;
+    let mut format = GUID_WICPixelFormat32bppRGBA;
+    frame.SetPixelFormat(&mut format)?;
+    // WIC's PNG encoder usually negotiates 32bpp BGRA or 24bpp BGR even when
+    // asked for RGBA, so convert the pixels to the format it actually chose.
+    let (converted, stride): (Option<Vec<u8>>, u32) = if format == GUID_WICPixelFormat32bppBGRA {
+        let mut data = Vec::with_capacity(pixels.len());
+        for px in pixels.chunks_exact(4) {
+            data.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+        (Some(data), w * 4)
+    } else if format == GUID_WICPixelFormat24bppBGR || format == GUID_WICPixelFormat24bppRGB {
+        let mut data = Vec::with_capacity(w as usize * h as usize * 3);
+        let bgr = format == GUID_WICPixelFormat24bppBGR;
+        for px in pixels.chunks_exact(4) {
+            if bgr {
+                data.extend_from_slice(&[px[2], px[1], px[0]]);
+            } else {
+                data.extend_from_slice(&[px[0], px[1], px[2]]);
+            }
+        }
+        (Some(data), w * 3)
+    } else {
+        (None, w * 4)
+    };
+    let data = converted.as_deref().unwrap_or(pixels);
+    frame.WritePixels(h, stride, data)?;
+    frame.Commit()?;
+    encoder.Commit()?;
+    let mut end = 0u64;
+    memory.Seek(0, STREAM_SEEK_END, Some(&mut end))?;
+    memory.Seek(0, STREAM_SEEK_SET, None)?;
+    if end > u32::MAX as u64 {
+        return Err(E_OUTOFMEMORY.into());
+    }
+    let mut png = vec![0u8; end as usize];
+    let mut read = 0u32;
+    memory
+        .Read(png.as_mut_ptr().cast(), end as u32, Some(&mut read))
+        .ok()?;
+    png.truncate(read as usize);
+    Ok(png)
 }
 
 // Low resolution, depth-tested silhouette previews. No full-size textures or GPU readbacks.
@@ -585,6 +748,53 @@ pub fn preview(m: &Model, fit: f32) -> Vec<u32> {
         }
     }
     color
+}
+
+#[cfg(test)]
+#[test]
+fn normalize_records_source_bounds_in_meta() {
+    let mut m = Model::default();
+    m.parts.push(Part {
+        vertices: vec![
+            Vertex {
+                pos: [0., 0., 0.],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [2., 0., 0.],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [0., 1., 0.],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+    normalize(&mut m).unwrap();
+    assert_eq!(m.meta.bounds_min, [0., 0., 0.]);
+    assert_eq!(m.meta.bounds_max, [2., 1., 0.]);
+    assert_eq!(m.meta.dimensions, [2., 1., 0.]);
+    assert_eq!(m.meta.center, [1., 0.5, 0.]);
+}
+
+#[cfg(test)]
+#[test]
+fn png_encoder_round_trips_through_wic() {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
+        let pixels = [
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255, 10, 20, 30, 255, 40,
+            50, 60, 255,
+        ];
+        let png = encode_png(3, 2, &pixels).unwrap();
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+        let (w, h, decoded) = decode(&png).unwrap();
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(decoded, pixels);
+        assert!(encode_png(0, 2, &[]).is_err());
+        CoUninitialize();
+    }
 }
 
 #[cfg(test)]

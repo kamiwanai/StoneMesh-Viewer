@@ -1,12 +1,15 @@
 #![windows_subsystem = "windows"]
+mod api;
 mod fbx;
 mod fbx_compat;
 mod gltf_loader;
 mod graphics;
 mod i18n;
+mod json;
 mod library;
 mod model;
 mod obj;
+mod refs;
 mod settings;
 mod settings_ui;
 mod shell;
@@ -38,14 +41,16 @@ unsafe fn start() -> Result<()> {
     let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
     settings::init();
-    let Some(path) = std::env::args_os()
-        .nth(1)
-        .map(std::path::PathBuf::from)
-        .or_else(|| ui::pick(HWND::default()))
-    else {
-        return Ok(());
-    };
-    let path = std::path::absolute(&path).unwrap_or(path);
+    let options = api::parse_args(std::env::args_os().skip(1))
+        .map_err(|error| Error::new(E_INVALIDARG, error))?;
+    let path = options.path.or_else(|| {
+        if options.port.is_none() {
+            ui::pick(HWND::default())
+        } else {
+            None
+        }
+    });
+    let path = path.map(|path| std::path::absolute(&path).unwrap_or(path));
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
     let class = w!("StoneMeshViewer");
     // Resource 1 is the multi-size icon group in assets/StoneMeshViewer.rc.
@@ -88,12 +93,16 @@ unsafe fn start() -> Result<()> {
         instance,
         None,
     )?;
-    ui::run(hwnd, path)
+    ui::run(hwnd, path, options.port, options.headless)
 }
 fn main() {
+    let headless = std::env::args_os().skip(1).any(|arg| arg == "--headless");
     unsafe {
         if let Err(e) = start() {
             eprintln!("{e}");
+            if headless {
+                std::process::exit(1);
+            }
             MessageBoxW(
                 None,
                 &HSTRING::from(e.to_string()),
