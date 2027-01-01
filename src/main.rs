@@ -7,6 +7,7 @@ mod fbx_compat;
 mod gltf_loader;
 mod gltf_rig;
 mod graphics;
+mod hotkeys;
 mod i18n;
 mod json;
 mod library;

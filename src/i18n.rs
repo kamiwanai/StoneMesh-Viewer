@@ -272,10 +272,9 @@ impl Lang {
         self.pick("After · candidate", "После · вариант")
     }
 
-    pub fn pair_jump(self) -> &'static str {
-        self.pick("Worst tile (J)", "К худшему (J)")
+    pub fn pair_jump(self, key: &str) -> String {
+        format!("{} ({key})", self.pick("Worst tile", "К худшему"))
     }
-
     pub fn pair_empty(self) -> &'static str {
         self.pick(
             "Choose a source and a candidate to compare",
@@ -375,13 +374,12 @@ impl Lang {
         )
     }
 
-    pub fn pair_hint(self) -> &'static str {
-        self.pick(
-            "B — before/after · J — worst tile · Esc — back",
-            "B — до/после · J — к худшему · Esc — назад",
-        )
+    pub fn pair_hint(self, flip: &str, worst: &str) -> String {
+        match self {
+            Self::En => format!("{flip} — before/after · {worst} — worst tile · Esc — back"),
+            Self::Ru => format!("{flip} — до/после · {worst} — к худшему · Esc — назад"),
+        }
     }
-
     pub fn pair_blend_warning(self) -> &'static str {
         self.pick(
             "BLEND materials: translucency is diagnostic only, visibility not verified",
@@ -602,8 +600,8 @@ impl Lang {
 
     pub fn rig_only_gltf(self) -> &'static str {
         self.pick(
-            "Rig/animation is available for GLB and glTF only (R)",
-            "Риг/анимация доступны только для GLB и glTF (R)",
+            "Rig/animation is available for GLB and glTF only",
+            "Риг/анимация доступны только для GLB и glTF",
         )
     }
 

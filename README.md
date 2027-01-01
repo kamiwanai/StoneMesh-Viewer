@@ -36,26 +36,35 @@ The app lists models in the current folder in natural filename order. Moving pas
 | Mouse near the top edge | Show the path, subfolders, and filmstrip. Move the mouse down to hide them |
 | Wheel over the filmstrip / folder row | Scroll models / subfolders |
 | Click a thumbnail, folder, or Up | Open a model or change directory |
-| Click the gear in the top panel | Open Settings: polygon edges, textures, and interface language |
+| F1 or gear in the top panel | Settings: display, language, keyboard shortcuts and mouse guide |
 | Ctrl + O or Open… | Choose another file |
 | C | Show or hide polygon edges over the model |
 | V | Toggle textured materials and the grey view |
+| R or Rig / animation in the top panel | Open / close the skeleton and animation inspector (GLB / glTF only). The same button is available in Settings → General on narrow windows |
+| Space (rig mode) | Play / pause the selected animation |
+| [ / ] (rig mode) | Previous / next animation clip. The playback bar also offers clip navigation and seeking |
+| P | Open pair comparison |
+| B / J (pair mode) | Switch before/after; jump to the worst retained tile |
+| F2 / F5 | Rename the selected file / refresh folder |
+| Ctrl + C / X / V | Copy / cut / paste files |
+| Ctrl + Z | Undo the most recent deletion |
+| Alt + Enter | File properties |
 | Delete | Move the current model to the Recycle Bin after confirmation. The next model opens automatically and a short banner shows which file was moved. Hover the banner to pause its countdown; click Cancel to restore the file |
 | Double-click the scene | Toggle between fullscreen and windowed mode |
-| Esc or × in the top-right corner of the panel | Close StoneMesh Viewer. In fullscreen, click directly in the screen corner |
+| Esc | Leave pair/rig mode, or close StoneMesh Viewer in the ordinary view |
+| × in the top-right corner of the panel / Alt + F4 | Close StoneMesh Viewer |
 
 Face, quad, and triangle counters are always visible in the lower-left corner. In C mode, OBJ and FBX show the outlines of the original polygons without helper diagonals, while GLB and glTF show triangle edges.
 
 C and V take effect immediately and are saved with the other settings. For OBJ and FBX, polygons are counted before triangulation, including instances. In glTF and GLB, the original quads are unknown, so the viewer shows `n/a (triangulated)` and the scene triangle count. Grey thumbnails are rendered separately from textures. An × inside a thumbnail marks an error, and an ellipsis means loading.
 
-The gear icon in the top-right of the panel opens a small Settings popup:
+Open Settings with the gear icon or **F1**. The General tab contains display toggles, language, a mouse control guide, and a **Rig / animations** button. Move the pointer to the top edge of the viewer to find this button in the expanded navigation bar; on narrow windows use Settings instead.
 
-![StoneMesh Viewer Settings popup](assets/settings.png)
+- **Polygon edges** and **Textures** apply immediately. **Language** switches between **System**, **English** and **Русский**.
+- **Keyboard shortcuts** lists all available commands and their current bindings. Click a changeable row, then press a new combination (letters, digits, bracket keys, Space or F-keys, optionally Ctrl/Shift). Conflicts and reserved keys are rejected; familiar Windows file controls, Esc, arrow navigation and Alt+Enter are fixed. Esc cancels an active capture, and **Reset shortcuts** restores the defaults without changing display settings.
+- All changes are saved automatically to `%APPDATA%\StoneMeshViewer\settings.ini`. The table above shows default bindings; use the in-app menu for current bindings. Press Esc or × to close Settings.
 
-- **Polygon edges** and **Textures** mirror C and V and apply immediately.
-- **Language** switches between **System** (follow the Windows display language), **English**, and **Русский**.
-- Changes are applied immediately and saved automatically to `%APPDATA%\StoneMeshViewer\settings.ini`. Press Esc or × to close the popup.
-
+The rig inspector is opt-in. Open a loaded GLB/glTF with a skin or clips, activate the rig button, and use the panel's previous/next, play/pause and seeking controls. Esc exits rig mode before closing the viewer. FBX animation is not supported.
 When moving to the 10th model, the 10th starts loading first, followed by the 9th and 11th. Visible thumbnails get the next priority, then the remaining neighbors in distance order. A load already in progress for a needed neighbor continues. Obsolete results are discarded. A call to a third-party decoder that has already started sometimes has to finish on its worker thread.
 
 ## Agent access: local API and MCP
@@ -178,7 +187,7 @@ UI checks require Python and Pillow. Run `python tools/samples.py`, then `python
 
 ## Limitations
 
-- Static view, hardware Direct3D 11 feature level 11_0. Base color and diffuse textures are displayed. There is no animation, skeletal deformation, full PBR, or correct transparent surface sorting. V helps inspect the shape.
+- Static view, hardware Direct3D 11 feature level 11_0. Base color and diffuse textures are displayed. GLB/glTF skin animation and skeleton inspection are supported in the opt-in rig mode. FBX animation, full PBR and correct transparent surface sorting are not supported. V helps inspect the shape.
 - FBX support is limited to what fbx-rs can do. For some non-ASCII properties, a metadata copy is reparsed with characters replaced. Dedicated texture filename nodes are preserved. Concave OBJ polygons may display inaccurately. Quantized coordinates and UVs (`KHR_mesh_quantization`), base texture transforms (`KHR_texture_transform`), and WebP (`EXT_texture_webp`) are supported. Draco and Meshopt are not supported.
 - Model limit is 256 MiB and 12 million vertices after expansion. Above the limit, OBJ/FBX geometry may be incomplete or loading may fail. External resources are resolved through relative local paths. The WebP decoder is built in. Other image formats use Windows WIC codecs. Per-image limits are 64 MiB of input and 70 million pixels. On load, the longest side is scaled down to 2048 pixels. A missing texture leaves the geometry visible.
 - Four loader threads. Two are reserved for the selected model, including repeated navigation during loading. The others prepare neighbors and thumbnails. The ready-scene cache is limited to 32 entries and 512 MiB, estimated from buffer and texture sizes. Temporary decoder and driver memory and up to 256 thumbnails are accounted for separately. Directory reads and sorting are synchronous. Very large directories or models, or slow storage, may cause delays.

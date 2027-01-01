@@ -5,6 +5,7 @@ use crate::{
         self, CompareError, CompareLimits, CompareOptions, CompareStatus, PixelRect, ViewComparison,
     },
     graphics::{self, Camera, CommonFrame, ComparePasses, LineBatch, Renderer, Scene, SIDE},
+    hotkeys::{Command, Key, Mode},
     i18n::{tr, tr_owned, Lang},
     json::Json,
     library::*,
@@ -46,6 +47,8 @@ const BLENDER_W: i32 = 42;
 const HEADER_GAP: i32 = 8;
 const DIR_TEXT_BASE_X: i32 = 316;
 const DIR_TEXT_X: i32 = BLENDER_X + BLENDER_W + HEADER_GAP;
+const RIG_X: i32 = DIR_TEXT_X;
+const RIG_W: i32 = 126;
 const HEADER_H: i32 = 42;
 const COUNTER_W: i32 = 130;
 const NOTICE_TIMER: usize = 1;
@@ -110,8 +113,19 @@ fn blender_visible(w: i32) -> bool {
 fn blender_hit(w: i32, x: i32, y: i32) -> bool {
     blender_visible(w) && over_blender(x, y)
 }
+fn rig_button_rect() -> RECT {
+    rect(RIG_X, 6, RIG_W, HEADER_H - 10)
+}
+fn rig_button_visible(w: i32) -> bool {
+    rig_button_rect().right + HEADER_GAP <= counter_x(w)
+}
+fn rig_button_hit(w: i32, x: i32, y: i32) -> bool {
+    rig_button_visible(w) && in_rect(rig_button_rect(), x, y)
+}
 fn dir_text_x(w: i32) -> i32 {
-    if blender_visible(w) {
+    if rig_button_visible(w) {
+        rig_button_rect().right + HEADER_GAP
+    } else if blender_visible(w) {
         DIR_TEXT_X
     } else {
         DIR_TEXT_BASE_X
@@ -205,7 +219,13 @@ unsafe fn draw_blender(dc: HDC, hover: bool) {
         let inner_pen = CreatePen(PS_SOLID, 1, COLORREF(color));
         let old_inner_brush = SelectObject(dc, inner_brush);
         let old_inner_pen = SelectObject(dc, inner_pen);
-        let _ = Ellipse(dc, cx - radius, cy - radius, cx + radius + 1, cy + radius + 1);
+        let _ = Ellipse(
+            dc,
+            cx - radius,
+            cy - radius,
+            cx + radius + 1,
+            cy + radius + 1,
+        );
         SelectObject(dc, old_inner_pen);
         SelectObject(dc, old_inner_brush);
         let _ = DeleteObject(inner_pen);
@@ -1026,7 +1046,11 @@ fn tile_overlay_rect(
 // Preview viewport for pair comparison: bounded long side, aspect preserved and
 // capped by CompareLimits. Coordinates of worst tiles live in this reduced space
 // and are mapped to the window by tile_overlay_rect/jump_camera.
-fn compare_viewport(w: u32, h: u32, limits: &CompareLimits) -> std::result::Result<(u32, u32), CompareError> {
+fn compare_viewport(
+    w: u32,
+    h: u32,
+    limits: &CompareLimits,
+) -> std::result::Result<(u32, u32), CompareError> {
     if w == 0 || h == 0 {
         return Ok((w, h));
     }
@@ -1307,7 +1331,10 @@ impl View {
                     ),
                     ("materials".into(), json_strings(&meta.material_names)),
                     ("textures".into(), Json::Arr(textures)),
-                    ("missing_textures".into(), json_strings(&meta.missing_textures)),
+                    (
+                        "missing_textures".into(),
+                        json_strings(&meta.missing_textures),
+                    ),
                     (
                         "uv".into(),
                         Json::Obj(vec![
@@ -1751,9 +1778,10 @@ impl View {
                 api::Response::json(200, &api::compare_capabilities(headless)),
                 false,
             ),
-            ("POST", "/v1/compare") => {
-                (api::compare_endpoint(request, renderer, headless, cancel), false)
-            }
+            ("POST", "/v1/compare") => (
+                api::compare_endpoint(request, renderer, headless, cancel),
+                false,
+            ),
             _ if matches!(
                 path,
                 "/health"
@@ -1838,7 +1866,9 @@ impl View {
         self.pair_report = None;
         if self.drag != 0 {
             self.drag = 0;
-            unsafe { let _ = ReleaseCapture(); }
+            unsafe {
+                let _ = ReleaseCapture();
+            }
         }
     }
     unsafe fn enter_pair(&mut self) {
@@ -2360,10 +2390,14 @@ impl View {
             true,
         );
         let can_jump = self.pair_has_worst();
+        let worst_key = settings::get()
+            .hotkeys
+            .get(Command::Worst)
+            .label(lang == Lang::Ru);
         draw_pair_button(
             dc,
             layout.jump,
-            lang.pair_jump(),
+            &lang.pair_jump(&worst_key),
             in_rect(layout.jump, mx, my),
             can_jump,
         );
@@ -2578,7 +2612,12 @@ impl View {
             .as_ref()
             .map(|pair| pair.message.as_str())
             .filter(|message| !message.is_empty());
-        let hint = report_message.or(warning).unwrap_or(lang.pair_hint());
+        let bindings = settings::get().hotkeys;
+        let pair_hint = lang.pair_hint(
+            &bindings.get(Command::Flip).label(lang == Lang::Ru),
+            &bindings.get(Command::Worst).label(lang == Lang::Ru),
+        );
+        let hint = report_message.or(warning).unwrap_or(&pair_hint);
         text(
             dc,
             line(2),
@@ -2729,6 +2768,11 @@ impl View {
             return true;
         }
         self.reset_rig_work();
+        if self.panel {
+            self.panel = false;
+            self.plan();
+            self.sync_blender_tooltip();
+        }
         let generation = self.rig_gen;
         self.rig_mode = true;
         self.rig_state = RigState::Loading {
@@ -3513,18 +3557,14 @@ impl View {
                 Err(blender::BlenderError::MissingModel) => {
                     (self.lang.blender_missing_file().to_owned(), MB_ICONWARNING)
                 }
-                Err(blender::BlenderError::BlenderNotFound) => (
-                    self.lang.blender_not_found().to_owned(),
-                    MB_ICONINFORMATION,
-                ),
+                Err(blender::BlenderError::BlenderNotFound) => {
+                    (self.lang.blender_not_found().to_owned(), MB_ICONINFORMATION)
+                }
                 Err(blender::BlenderError::LaunchFailed(error)) => {
                     (self.lang.blender_launch_failed(&error), MB_ICONERROR)
                 }
             },
-            None => (
-                self.lang.blender_unsupported().to_owned(),
-                MB_ICONWARNING,
-            ),
+            None => (self.lang.blender_unsupported().to_owned(), MB_ICONWARNING),
         };
         let title = HSTRING::from("Blender");
         let message = HSTRING::from(message);
@@ -3588,6 +3628,25 @@ impl View {
             }
             if blender_visible(w) {
                 draw_blender(dc, over_blender(mx, my));
+            }
+            if rig_button_visible(w) {
+                let button = rig_button_rect();
+                fill(
+                    dc,
+                    button,
+                    if self.rig_mode || rig_button_hit(w, mx, my) {
+                        0x505050
+                    } else {
+                        0x303030
+                    },
+                );
+                text(
+                    dc,
+                    button,
+                    self.lang.pick("Rig / animation", "Риг / анимация"),
+                    true,
+                    true,
+                );
             }
             let counter_x = counter_x(w);
             let dir_x = dir_text_x(w);
@@ -3746,6 +3805,7 @@ impl View {
         );
         let key = msg.wParam.0 as u16;
         match msg.message {
+            settings_ui::RIG_REQUEST if !self.pair => return self.toggle_rig(renderer),
             CHANGED => {
                 let saved = settings::get();
                 let previous_lang = self.lang;
@@ -4063,67 +4123,71 @@ impl View {
                 }
                 return redraw;
             }
-            WM_SYSKEYDOWN
-                if key == 13
-                    && GetKeyState(18) < 0
-                    && msg.lParam.0 & (1 << 30) == 0
-                    && !self.pair =>
-            {
-                self.show_properties();
-            }
-            WM_KEYDOWN => {
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let first = msg.lParam.0 & (1 << 30) == 0;
-                if self.pair {
-                    match key {
-                        27 => self.exit_pair(),
-                        66 if first => self.pair_side = self.pair_side.toggled(),
-                        74 if first => self.jump_to_worst(),
-                        67 if first => {
-                            self.edges = !self.edges;
-                            self.save_view_settings();
-                        }
-                        86 if first => {
-                            self.textures = !self.textures;
-                            self.save_view_settings();
-                        }
-                        _ => return false,
-                    }
+                let chord = Key::new(
+                    key,
+                    GetKeyState(17) < 0,
+                    GetKeyState(16) < 0,
+                    GetKeyState(18) < 0,
+                );
+                let mode = if self.pair {
+                    Mode::Pair
+                } else if self.rig_mode {
+                    Mode::Rig
                 } else {
-                    let ctrl = GetKeyState(17) < 0;
-                    match key {
-                        27 if self.rig_mode => return self.toggle_rig(renderer),
-                        27 => self.request_close(),
-                        32 if first && !ctrl && self.rig_mode => {
-                            return self.rig_toggle_play(renderer)
-                        }
-                        37 => self.step(-1),
-                        39 => self.step(1),
-                        46 if first => self.delete_current(),
-                        67 if first && ctrl => self.copy_current(false),
-                        67 if first => {
-                            self.edges = !self.edges;
-                            self.save_view_settings();
-                        }
-                        80 if first => self.enter_pair(),
-                        82 if first && !ctrl => return self.toggle_rig(renderer),
-                        219 if first && self.rig_mode => return self.rig_set_clip(renderer, -1),
-                        221 if first && self.rig_mode => return self.rig_set_clip(renderer, 1),
-                        86 if first && ctrl => self.paste_clipboard(),
-                        86 if first => {
-                            self.textures = !self.textures;
-                            self.save_view_settings();
-                        }
-                        88 if first && ctrl => self.copy_current(true),
-                        79 if first && ctrl => {
-                            if let Some(p) = pick(self.hwnd) {
-                                self.folder(p)
-                            }
-                        }
-                        90 if first && ctrl => self.undo_delete(),
-                        113 if first => self.begin_rename(),
-                        116 if first => self.refresh(),
-                        _ => return false,
+                    Mode::Viewer
+                };
+                let resolved = if GetKeyState(91) < 0 || GetKeyState(92) < 0 {
+                    None
+                } else {
+                    settings::get().hotkeys.resolve(chord, mode, first)
+                };
+                let Some(command) = resolved else {
+                    if msg.message == WM_SYSKEYDOWN {
+                        let _ = TranslateMessage(msg);
+                        DispatchMessageW(msg);
                     }
+                    return false;
+                };
+                match command {
+                    Command::Escape if self.pair => self.exit_pair(),
+                    Command::Escape if self.rig_mode => return self.toggle_rig(renderer),
+                    Command::Escape => self.request_close(),
+                    Command::Settings => {
+                        let _ = settings_ui::open(self.hwnd, !self.pair);
+                        return false;
+                    }
+                    Command::Prev => self.step(-1),
+                    Command::Next => self.step(1),
+                    Command::Delete => self.delete_current(),
+                    Command::Copy => self.copy_current(false),
+                    Command::Cut => self.copy_current(true),
+                    Command::Paste => self.paste_clipboard(),
+                    Command::Open => {
+                        if let Some(p) = pick(self.hwnd) {
+                            self.folder(p);
+                        }
+                    }
+                    Command::Undo => self.undo_delete(),
+                    Command::Rename => self.begin_rename(),
+                    Command::Refresh => self.refresh(),
+                    Command::Properties => self.show_properties(),
+                    Command::Edges => {
+                        self.edges = !self.edges;
+                        self.save_view_settings();
+                    }
+                    Command::Textures => {
+                        self.textures = !self.textures;
+                        self.save_view_settings();
+                    }
+                    Command::Pair => self.enter_pair(),
+                    Command::Flip => self.pair_side = self.pair_side.toggled(),
+                    Command::Worst => self.jump_to_worst(),
+                    Command::Rig => return self.toggle_rig(renderer),
+                    Command::Play => return self.rig_toggle_play(renderer),
+                    Command::PrevClip => return self.rig_set_clip(renderer, -1),
+                    Command::NextClip => return self.rig_set_clip(renderer, 1),
                 }
             }
             WM_TIMER if msg.wParam.0 == NOTICE_TIMER => {
@@ -4189,8 +4253,11 @@ impl View {
                     return false;
                 }
                 if over_gear(self.w, x, y) {
-                    let _ = settings_ui::open(self.hwnd);
+                    let _ = settings_ui::open(self.hwnd, true);
                     return false;
+                }
+                if rig_button_hit(self.w, x, y) {
+                    return self.toggle_rig(renderer);
                 }
                 if blender_hit(self.w, x, y) {
                     if let Some(tip) = &self.blender_tip {
@@ -4396,10 +4463,7 @@ unsafe fn serve_api_calls(
 ) -> bool {
     let mut redraw = false;
     while let Ok(call) = server.try_recv() {
-        if call
-            .cancel
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
         let cancel = call.cancel.clone();
@@ -4551,11 +4615,7 @@ pub unsafe fn run(
         rig_last_tick: None,
         rig_scrubbing: false,
         rig_message: None,
-        blender_tip: blender::Tooltip::new(
-            hwnd,
-            Lang::current().open_in_blender(),
-            blender_rect(),
-        ),
+        blender_tip: blender::Tooltip::new(hwnd, Lang::current().open_in_blender(), blender_rect()),
     };
     if !headless {
         view.toggle();
@@ -4620,6 +4680,10 @@ pub unsafe fn run(
             if PeekMessageW(&mut next, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE).as_bool()
                 && next.message == WM_KEYDOWN
                 && matches!(next.wParam.0, 37 | 39)
+                && GetKeyState(17) >= 0
+                && GetKeyState(16) >= 0
+                && GetKeyState(91) >= 0
+                && GetKeyState(92) >= 0
             {
                 continue;
             }
@@ -5345,7 +5409,10 @@ mod blender_button_tests {
     fn blender_button_fits_header_without_overlapping_controls() {
         let button = blender_rect();
         assert_eq!((button.left, button.top), (BLENDER_X, 0));
-        assert_eq!((button.right, button.bottom), (BLENDER_X + BLENDER_W, HEADER_H));
+        assert_eq!(
+            (button.right, button.bottom),
+            (BLENDER_X + BLENDER_W, HEADER_H)
+        );
         assert_eq!(button.right, 350);
         assert_eq!(DIR_TEXT_X, 358);
         assert!(over_blender(button.left, button.top));
@@ -5357,7 +5424,14 @@ mod blender_button_tests {
             let header = rect(0, 0, w, HEADER_H);
             assert!(blender_visible(w), "visible at {w}");
             assert!(blender_hit(w, button.left, button.top), "hit at {w}");
-            assert_eq!(dir_text_x(w), DIR_TEXT_X);
+            assert_eq!(
+                dir_text_x(w),
+                if rig_button_visible(w) {
+                    rig_button_rect().right + HEADER_GAP
+                } else {
+                    DIR_TEXT_X
+                }
+            );
             assert!(button.left >= 302, "after Pair button");
             assert!(button.right <= DIR_TEXT_X);
             assert!(button.right + HEADER_GAP <= counter_x(w));
@@ -5368,16 +5442,34 @@ mod blender_button_tests {
                 rect(8, 6, 94, 32),
                 rect(108, 6, 94, 32),
                 rect(208, 6, 94, 32),
+                rig_button_rect(),
             ] {
-                assert!(!(button.left < other.right
-                    && other.left < button.right
-                    && button.top < other.bottom
-                    && other.top < button.bottom));
+                assert!(
+                    !(button.left < other.right
+                        && other.left < button.right
+                        && button.top < other.bottom
+                        && other.top < button.bottom)
+                );
             }
             assert!(header.left < button.left && button.right < header.right);
         }
     }
 
+    #[test]
+    fn rig_button_has_room_or_is_hidden() {
+        let rig = rig_button_rect();
+        assert!(rig.left >= blender_rect().right + HEADER_GAP);
+        for w in [320, 586, 700] {
+            assert!(!rig_button_visible(w));
+            assert!(!rig_button_hit(w, rig.left, rig.top));
+        }
+        for w in [720, 800, 1920] {
+            assert!(rig_button_visible(w));
+            assert!(rig_button_hit(w, rig.left, rig.top));
+            assert!(rig.right + HEADER_GAP <= counter_x(w));
+            assert!(dir_text_x(w) >= rig.right + HEADER_GAP);
+        }
+    }
     #[test]
     fn blender_button_and_tooltip_are_disabled_when_header_is_narrow() {
         let button = blender_rect();
