@@ -25,6 +25,9 @@ impl Key {
             }
         }
         s.push_str(&match self.vk {
+            8 => "Backspace".into(),
+            38 => "Up".into(),
+            40 => "Down".into(),
             13 => "Enter".into(),
             27 => "Esc".into(),
             32 => if ru { "Пробел" } else { "Space" }.into(),
@@ -98,6 +101,10 @@ pub enum Command {
     Rename,
     Refresh,
     Properties,
+    Browser,
+    BrowserUp,
+    BrowserDown,
+    BrowserParent,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +112,7 @@ pub enum Mode {
     Viewer,
     Rig,
     Pair,
+    Browser,
 }
 impl Mode {
     const fn mask(self) -> u8 {
@@ -112,10 +120,13 @@ impl Mode {
             Self::Viewer => 1,
             Self::Rig => 2,
             Self::Pair => 4,
+            Self::Browser => 8,
         }
     }
 }
-const VIEWER: u8 = 1 | 2;
+const MODEL: u8 = 1 | 2;
+const BROWSER: u8 = 8;
+const VIEWER: u8 = MODEL | BROWSER;
 const RIG: u8 = 2;
 const PAIR: u8 = 4;
 const ALL: u8 = VIEWER | PAIR;
@@ -142,7 +153,7 @@ impl Spec {
 }
 
 // Command order is its binding array index (verified by tests).
-const COUNT: usize = 22;
+const COUNT: usize = 26;
 use Command::*;
 pub const SPECS: [Spec; COUNT] = [
     spec(
@@ -162,7 +173,7 @@ pub const SPECS: [Spec; COUNT] = [
         "Риг и анимации",
         plain(82),
         true,
-        VIEWER,
+        MODEL,
         false,
     ),
     spec(
@@ -202,7 +213,7 @@ pub const SPECS: [Spec; COUNT] = [
         "Сравнить пару",
         plain(80),
         true,
-        VIEWER,
+        MODEL,
         false,
     ),
     spec(
@@ -363,6 +374,46 @@ pub const SPECS: [Spec; COUNT] = [
         Key::new(13, false, false, true),
         false,
         VIEWER,
+        false,
+    ),
+    spec(
+        Browser,
+        "browser",
+        "File browser / view",
+        "\u{0424}\u{0430}\u{0439}\u{043b}\u{044b} / \u{0432}\u{0438}\u{0434}",
+        plain(13),
+        false,
+        VIEWER,
+        false,
+    ),
+    spec(
+        BrowserUp,
+        "browser_up",
+        "Browser: row up",
+        "\u{0421}\u{0442}\u{0440}\u{043e}\u{043a}\u{0430} \u{0432}\u{0432}\u{0435}\u{0440}\u{0445}",
+        plain(38),
+        false,
+        BROWSER,
+        true,
+    ),
+    spec(
+        BrowserDown,
+        "browser_down",
+        "Browser: row down",
+        "\u{0421}\u{0442}\u{0440}\u{043e}\u{043a}\u{0430} \u{0432}\u{043d}\u{0438}\u{0437}",
+        plain(40),
+        false,
+        BROWSER,
+        true,
+    ),
+    spec(
+        BrowserParent,
+        "browser_parent",
+        "Browser: parent folder",
+        "\u{041f}\u{0430}\u{043f}\u{043a}\u{0430} \u{0432}\u{044b}\u{0448}\u{0435}",
+        plain(8),
+        false,
+        BROWSER,
         false,
     ),
 ];

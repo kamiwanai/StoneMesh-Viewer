@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 mod api;
 mod blender;
+mod browser;
 mod compare;
 mod fbx;
 mod fbx_compat;
+mod gif_export;
 mod gltf_loader;
 mod gltf_rig;
 mod graphics;
@@ -35,6 +37,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     match msg {
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            if l.0 != 0 {
+                let r = &*(l.0 as *const RECT);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }

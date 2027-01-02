@@ -6,9 +6,12 @@
 mod json;
 
 use json::Json;
+use meshoptimizer_rs::{codec, Workspace};
 use std::{
+    cell::{Cell, OnceCell},
     fmt,
     io::Read,
+    ops::Range,
     time::{Duration, Instant},
 };
 
@@ -24,6 +27,13 @@ pub const MAX_ACCESSOR_COUNT: usize = MAX_TRIANGLES * 3;
 pub const MAX_NODES: usize = 4096;
 pub const MAX_NODE_DEPTH: usize = 64;
 pub const MAX_BUFFER_VIEWS: usize = 8192;
+// A GLB thumbnail has only one actual BIN. Logical meshopt placeholders never
+// allocate; cap their total declarations and separately cap requested decoded geometry.
+const MAX_BUFFERS: usize = 16;
+const MAX_LOGICAL_BYTES: usize = 512 * 1024 * 1024;
+const MAX_MESHOPT_VIEW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_MESHOPT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MESHOPT: &str = "EXT_meshopt_compression";
 pub const MAX_ACCESSORS: usize = 4096;
 pub const MAX_MESHES: usize = 1024;
 pub const MAX_MATERIALS: usize = 1024;
@@ -139,9 +149,23 @@ enum Ty {
 }
 
 struct View {
-    offset: usize,
+    storage: ViewStorage,
     len: usize,
     stride: Option<usize>,
+}
+
+enum ViewStorage {
+    Bin(Range<usize>),
+    Meshopt(Compressed),
+}
+
+struct Compressed {
+    source: Range<usize>,
+    mode: codec::Mode,
+    filter: codec::Filter,
+    count: usize,
+    stride: usize,
+    decoded: OnceCell<Vec<u8>>,
 }
 
 struct Accessor {
@@ -179,6 +203,7 @@ struct Glb<'a> {
     views: Vec<View>,
     accessors: Vec<Accessor>,
     buffer: &'a [u8],
+    decoded_bytes: Cell<usize>,
     materials: Vec<[f32; 3]>,
     quantized_positions: bool,
     deadline: Deadline,
@@ -253,59 +278,105 @@ fn parse_glb(data: &[u8], deadline: Deadline) -> Result<Scene, ThumbError> {
     }
 
     let buffers = field_array(&root, "buffers").ok_or(ThumbError::Invalid("buffers"))?;
-    if buffers.len() > 1 {
-        return Err(ThumbError::Invalid("multiple buffers"));
-    }
     if buffers.is_empty() {
         return Err(ThumbError::NoGeometry);
     }
-    let first_buffer = &buffers[0];
-    if first_buffer.get("uri").is_some() {
-        return Err(ThumbError::Invalid("external buffer"));
+    if buffers.len() > MAX_BUFFERS {
+        return Err(ThumbError::TooLarge);
     }
+    let required = field_array(&root, "extensionsRequired")
+        .is_some_and(|exts| exts.iter().any(|e| e.as_str() == Some(MESHOPT)));
     let bin = bin.ok_or(ThumbError::Invalid("missing bin"))?;
-    let buffer_len = as_index(
-        first_buffer
-            .get("byteLength")
-            .ok_or(ThumbError::Invalid("buffer length"))?,
-    )?;
-    if buffer_len > bin.len() {
-        return Err(ThumbError::Invalid("buffer range"));
+    let mut sizes = Vec::with_capacity(buffers.len());
+    let mut declared_total = 0usize;
+    for (i, b) in buffers.iter().enumerate() {
+        if b.get("uri").is_some() {
+            return Err(ThumbError::Invalid("external buffer"));
+        }
+        let len = opt_index(b, "byteLength")?.ok_or(ThumbError::Invalid("buffer length"))?;
+        let tagged = match b.get("extensions").and_then(|e| e.get(MESHOPT)) {
+            None => false,
+            Some(ext) => ext
+                .get("fallback")
+                .and_then(Json::as_bool)
+                .ok_or(ThumbError::Invalid("meshopt fallback"))?,
+        };
+        // One actual BIN; every later URI-less buffer is a logical placeholder
+        // only in a meshopt-required GLB. Optional external fallback is unsupported.
+        if (i == 0 && (tagged || len > bin.len())) || (i != 0 && !required) {
+            return Err(ThumbError::Invalid("buffer range"));
+        }
+        declared_total = declared_total
+            .checked_add(len)
+            .ok_or(ThumbError::TooLarge)?;
+        if declared_total > MAX_LOGICAL_BYTES {
+            return Err(ThumbError::TooLarge);
+        }
+        sizes.push(len);
     }
-    let buffer = &bin[..buffer_len];
+    let buffer = &bin[..sizes[0]];
 
     let json_views = field_array(&root, "bufferViews").ok_or(ThumbError::Invalid("bufferViews"))?;
     if json_views.len() > MAX_BUFFER_VIEWS {
         return Err(ThumbError::TooLarge);
     }
     let mut views = Vec::with_capacity(json_views.len());
+    let mut compressed_ranges = Vec::new();
+    let mut placeholders_used = vec![false; sizes.len()];
     for (i, view) in json_views.iter().enumerate() {
         if i % 1024 == 0 {
             deadline.check()?;
         }
-        if opt_index(view, "buffer")? != Some(0) {
-            return Err(ThumbError::Invalid("buffer index"));
-        }
+        let dest = opt_index(view, "buffer")?.ok_or(ThumbError::Invalid("buffer index"))?;
+        let dest_len = *sizes.get(dest).ok_or(ThumbError::Invalid("buffer index"))?;
         let offset = opt_index(view, "byteOffset")?.unwrap_or(0);
-        let len = as_index(
-            view.get("byteLength")
-                .ok_or(ThumbError::Invalid("bufferView length"))?,
-        )?;
+        let len = opt_index(view, "byteLength")?.ok_or(ThumbError::Invalid("bufferView length"))?;
         let end = offset
             .checked_add(len)
             .ok_or(ThumbError::Invalid("bufferView range"))?;
-        if end > buffer.len() {
+        if end > dest_len {
             return Err(ThumbError::Invalid("bufferView range"));
         }
         let stride = opt_index(view, "byteStride")?;
         if stride.is_some_and(|s| s == 0 || s > 64 * 1024) {
             return Err(ThumbError::Invalid("byteStride"));
         }
+        let storage = match view.get("extensions").and_then(|e| e.get(MESHOPT)) {
+            None if dest == 0 => ViewStorage::Bin(offset..end),
+            None => return Err(ThumbError::Invalid("uncompressed placeholder view")),
+            Some(ext) => {
+                let comp = parse_compressed(ext, len, stride, buffer.len())?;
+                compressed_ranges.push((dest, offset, end));
+                placeholders_used[dest] = true;
+                ViewStorage::Meshopt(comp)
+            }
+        };
         views.push(View {
-            offset,
+            storage,
             len,
             stride,
         });
+    }
+    // Same nonoverlapping destination/source rules as the viewer: no ambiguous
+    // decoded ranges and no encoded bytes in a destination range of the real BIN.
+    if placeholders_used.iter().skip(1).any(|used| !used) {
+        return Err(ThumbError::Invalid("unused meshopt placeholder"));
+    }
+    compressed_ranges.sort_unstable();
+    if compressed_ranges
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[0].2 > pair[1].1)
+    {
+        return Err(ThumbError::Invalid("overlapping meshopt views"));
+    }
+    let physical = &compressed_ranges[..compressed_ranges.partition_point(|r| r.0 == 0)];
+    for view in &views {
+        if let ViewStorage::Meshopt(comp) = &view.storage {
+            let at = physical.partition_point(|r| r.2 <= comp.source.start);
+            if physical.get(at).is_some_and(|r| r.1 < comp.source.end) {
+                return Err(ThumbError::Invalid("overlapping meshopt source"));
+            }
+        }
     }
 
     let json_accs = field_array(&root, "accessors").ok_or(ThumbError::Invalid("accessors"))?;
@@ -314,9 +385,11 @@ fn parse_glb(data: &[u8], deadline: Deadline) -> Result<Scene, ThumbError> {
     }
     let quantized_positions = ["extensionsUsed", "extensionsRequired"].iter().any(|key| {
         field_array(&root, key).is_some_and(|exts| {
-            exts.iter().any(|ext| ext.as_str() == Some("KHR_mesh_quantization"))
+            exts.iter()
+                .any(|ext| ext.as_str() == Some("KHR_mesh_quantization"))
         })
-    });    let mut accessors = Vec::with_capacity(json_accs.len());
+    });
+    let mut accessors = Vec::with_capacity(json_accs.len());
     for (i, acc) in json_accs.iter().enumerate() {
         if i % 1024 == 0 {
             deadline.check()?;
@@ -359,7 +432,9 @@ fn parse_glb(data: &[u8], deadline: Deadline) -> Result<Scene, ThumbError> {
             sparse: acc.get("sparse").is_some(),
             normalized: match acc.get("normalized") {
                 None => false,
-                Some(value) => value.as_bool().ok_or(ThumbError::Invalid("accessor normalized"))?,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or(ThumbError::Invalid("accessor normalized"))?,
             },
         });
     }
@@ -413,6 +488,7 @@ fn parse_glb(data: &[u8], deadline: Deadline) -> Result<Scene, ThumbError> {
         views,
         accessors,
         buffer,
+        decoded_bytes: Cell::new(0),
         materials,
         quantized_positions,
         deadline,
@@ -586,16 +662,18 @@ impl Glb<'_> {
         if acc.count > MAX_VERTICES {
             return Err(ThumbError::TooLarge);
         }
-        let (base, stride) = self.accessor_range(acc, size * 3)?;
+        let (bytes, base, stride) = self.accessor_data(acc, size * 3, false)?;
         let read = |p| -> f32 {
             let value = match acc.comp {
-                5120 => self.buffer[p] as i8 as f32,
-                5121 => self.buffer[p] as f32,
-                5122 => i16::from_le_bytes([self.buffer[p], self.buffer[p + 1]]) as f32,
-                5123 => u16::from_le_bytes([self.buffer[p], self.buffer[p + 1]]) as f32,
-                _ => f32_le(self.buffer, p),
+                5120 => bytes[p] as i8 as f32,
+                5121 => bytes[p] as f32,
+                5122 => i16::from_le_bytes([bytes[p], bytes[p + 1]]) as f32,
+                5123 => u16::from_le_bytes([bytes[p], bytes[p + 1]]) as f32,
+                _ => f32_le(bytes, p),
             };
-            if !acc.normalized { return value; }
+            if !acc.normalized {
+                return value;
+            }
             match acc.comp {
                 5120 => (value / 127.0).max(-1.0),
                 5121 => value / 255.0,
@@ -635,7 +713,7 @@ impl Glb<'_> {
             5125 => 4,
             _ => return Err(ThumbError::Invalid("index componentType")),
         };
-        let (base, stride) = self.accessor_range(acc, size)?;
+        let (bytes, base, stride) = self.accessor_data(acc, size, true)?;
         let mut out = Vec::with_capacity(acc.count);
         for i in 0..acc.count {
             if i % 4096 == 0 {
@@ -643,21 +721,21 @@ impl Glb<'_> {
             }
             let p = base + i * stride;
             let value = match size {
-                1 => self.buffer[p] as u32,
-                2 => u16::from_le_bytes([self.buffer[p], self.buffer[p + 1]]) as u32,
-                _ => u32::from_le_bytes([
-                    self.buffer[p],
-                    self.buffer[p + 1],
-                    self.buffer[p + 2],
-                    self.buffer[p + 3],
-                ]),
+                1 => bytes[p] as u32,
+                2 => u16::from_le_bytes([bytes[p], bytes[p + 1]]) as u32,
+                _ => u32::from_le_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]),
             };
             out.push(value);
         }
         Ok(out)
     }
 
-    fn accessor_range(&self, acc: &Accessor, elem: usize) -> Result<(usize, usize), ThumbError> {
+    fn accessor_data(
+        &self,
+        acc: &Accessor,
+        elem: usize,
+        indices: bool,
+    ) -> Result<(&[u8], usize, usize), ThumbError> {
         let view_index = acc.view.ok_or(ThumbError::Invalid("accessor view"))?;
         let view = self
             .views
@@ -667,14 +745,7 @@ impl Glb<'_> {
         if stride < elem {
             return Err(ThumbError::Invalid("accessor stride"));
         }
-        let base = view
-            .offset
-            .checked_add(acc.offset)
-            .ok_or(ThumbError::Invalid("accessor range"))?;
-        let view_end = view
-            .offset
-            .checked_add(view.len)
-            .ok_or(ThumbError::Invalid("accessor range"))?;
+        let base = acc.offset;
         let end = if acc.count == 0 {
             base
         } else {
@@ -686,11 +757,134 @@ impl Glb<'_> {
             .and_then(|v| v.checked_add(elem))
             .ok_or(ThumbError::Invalid("accessor range"))?
         };
-        if base > view_end || end > view_end || end > self.buffer.len() {
+        if end > view.len || base > view.len {
             return Err(ThumbError::Invalid("accessor range"));
         }
-        Ok((base, stride))
+        // Decode lazily only the POSITION/index views needed by the thumbnail.
+        // Unused textures, normals, UVs and animations never allocate decoded data.
+        let bytes = match &view.storage {
+            ViewStorage::Bin(range) => self
+                .buffer
+                .get(range.clone())
+                .ok_or(ThumbError::Invalid("bufferView range"))?,
+            ViewStorage::Meshopt(comp) => {
+                if comp.stride != stride
+                    || (indices && comp.mode == codec::Mode::Attributes)
+                    || (!indices && comp.mode != codec::Mode::Attributes)
+                    || (!indices
+                        && matches!(
+                            comp.filter,
+                            codec::Filter::Octahedral | codec::Filter::Quaternion
+                        ))
+                {
+                    return Err(ThumbError::Invalid("meshopt accessor layout"));
+                }
+                if let Some(decoded) = comp.decoded.get() {
+                    decoded
+                } else {
+                    self.deadline.check()?;
+                    let new_total = self
+                        .decoded_bytes
+                        .get()
+                        .checked_add(view.len)
+                        .ok_or(ThumbError::TooLarge)?;
+                    if view.len > MAX_MESHOPT_VIEW_BYTES || new_total > MAX_MESHOPT_TOTAL_BYTES {
+                        return Err(ThumbError::TooLarge);
+                    }
+                    let source = self
+                        .buffer
+                        .get(comp.source.clone())
+                        .ok_or(ThumbError::Invalid("compressed range"))?;
+                    let mut decoded = Vec::new();
+                    decoded
+                        .try_reserve_exact(view.len)
+                        .map_err(|_| ThumbError::TooLarge)?;
+                    decoded.resize(view.len, 0);
+                    decode_compressed(comp, source, &mut decoded)?;
+                    self.deadline.check()?;
+                    self.decoded_bytes.set(new_total);
+                    comp.decoded
+                        .set(decoded)
+                        .map_err(|_| ThumbError::Invalid("meshopt cache"))?;
+                    comp.decoded
+                        .get()
+                        .ok_or(ThumbError::Invalid("meshopt cache"))?
+                }
+            }
+        };
+        Ok((bytes, base, stride))
     }
+}
+
+fn parse_compressed(
+    ext: &Json,
+    len: usize,
+    parent_stride: Option<usize>,
+    bin_len: usize,
+) -> Result<Compressed, ThumbError> {
+    let invalid = ThumbError::Invalid("meshopt metadata");
+    if opt_index(ext, "buffer")? != Some(0) {
+        return Err(invalid);
+    }
+    let start = opt_index(ext, "byteOffset")?.unwrap_or(0);
+    let source_len = opt_index(ext, "byteLength")?.ok_or(invalid)?;
+    let end = start.checked_add(source_len).ok_or(invalid)?;
+    if source_len == 0 || end > bin_len {
+        return Err(ThumbError::Invalid("compressed range"));
+    }
+    let count = opt_index(ext, "count")?.ok_or(invalid)?;
+    let stride = opt_index(ext, "byteStride")?.ok_or(invalid)?;
+    let mode = codec::Mode::parse(ext.get("mode").and_then(Json::as_str).ok_or(invalid)?)
+        .map_err(|_| invalid)?;
+    let filter = match ext.get("filter") {
+        None => codec::Filter::None,
+        Some(v) => codec::Filter::parse(v.as_str().ok_or(invalid)?).map_err(|_| invalid)?,
+    };
+    // Same checked mode/count/stride/filter layout rules as the proven viewer.
+    codec::BufferView::new(mode, filter, count, stride).map_err(|_| invalid)?;
+    if count.checked_mul(stride) != Some(len) || parent_stride.is_some_and(|n| n != stride) {
+        return Err(invalid);
+    }
+    Ok(Compressed {
+        source: start..end,
+        mode,
+        filter,
+        count,
+        stride,
+        decoded: OnceCell::new(),
+    })
+}
+
+// Raw codec accepts v0 and v1 exactly like the installed pure Rust Viewer.
+// Caller owns a bounded byte slice; no FFI or compiler runtime required.
+fn decode_compressed(
+    comp: &Compressed,
+    source: &[u8],
+    decoded: &mut [u8],
+) -> Result<(), ThumbError> {
+    let mut ws = Workspace::default();
+    let invalid = ThumbError::Invalid("meshopt compressed data");
+    match comp.mode {
+        codec::Mode::Attributes => {
+            codec::decode_vertex_buffer_into(decoded, comp.count, comp.stride, source, &mut ws)
+        }
+        codec::Mode::Triangles => {
+            codec::decode_index_buffer_into(decoded, comp.count, comp.stride, source, &mut ws)
+        }
+        codec::Mode::Indices => {
+            codec::decode_index_sequence_into(decoded, comp.count, comp.stride, source, &mut ws)
+        }
+    }
+    .map_err(|_| invalid)?;
+    match comp.filter {
+        codec::Filter::None => Ok(()),
+        // A geometry-only thumbnail never requests normals or quaternions.
+        codec::Filter::Octahedral | codec::Filter::Quaternion => return Err(invalid),
+        codec::Filter::Exponential => {
+            codec::decode_filter_exp(decoded, comp.count, comp.stride, &mut ws)
+        }
+    }
+    .map_err(|_| invalid)
 }
 
 // Bounded pre-scan for json.rs: counts JSON values/keys (including every
@@ -1353,6 +1547,153 @@ mod tests {
         assert_eq!(normal,decoded);
         let missing_extension = quant.replace(r#""extensionsUsed":["KHR_mesh_quantization"],"#, "");
         assert!(render_glb(&glb(&missing_extension,&bin),64,fresh()).is_err());
+    }
+
+    // Independent byte streams generated by meshopt C++ 0.7.0 in SM22,
+    // interpreted here as 5 tightly-packed quantized U8x3+padding positions.
+    const COMPRESSED_POS: &[u8] = &[
+        161, 255, 0, 237, 12, 47, 210, 0, 171, 0, 131, 132, 0, 103, 0, 165, 166, 0, 35, 0, 67, 68,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 120, 86, 52, 18, 0,
+    ];
+    const COMPRESSED_TRIS: &[u8] = &[
+        225, 240, 16, 0, 118, 135, 86, 103, 120, 169, 134, 101, 137, 104, 152, 1, 105, 0, 0,
+    ];
+    const COMPRESSED_INDICES: &[u8] = &[209, 0, 4, 4, 0, 2, 8, 0, 0, 0, 0];
+
+    fn meshopt_fixture(tagged: bool, triangle: bool, unused: bool) -> (String, Vec<u8>, Vec<u8>) {
+        let encoded_indices = if triangle {
+            COMPRESSED_TRIS
+        } else {
+            COMPRESSED_INDICES
+        };
+        let bin = [COMPRESSED_POS, encoded_indices].concat();
+        let fallback = if tagged {
+            r#","extensions":{"EXT_meshopt_compression":{"fallback":true}}"#
+        } else {
+            ""
+        };
+        let unused_view = if unused {
+            // Valid metadata, intentionally invalid encoded bytes of an unused normal.
+            r#",{"buffer":1,"byteOffset":32,"byteLength":4,"extensions":{"EXT_meshopt_compression":{"buffer":0,"byteOffset":0,"byteLength":1,"byteStride":4,"count":1,"mode":"ATTRIBUTES","filter":"OCTAHEDRAL"}}}"#
+        } else {
+            ""
+        };
+        let json = format!(
+            r#"{{
+            "asset":{{"version":"2.0"}},
+            "extensionsRequired":["EXT_meshopt_compression","KHR_mesh_quantization"],
+            "buffers":[{{"byteLength":{src_len}}},{{"byteLength":{dst_len}{fallback}}}],
+            "bufferViews":[
+                {{"buffer":1,"byteOffset":0,"byteLength":20,"byteStride":4,"extensions":{{"EXT_meshopt_compression":{{"buffer":0,"byteLength":{pos_len},"byteStride":4,"count":5,"mode":"ATTRIBUTES"}}}}}},
+                {{"buffer":1,"byteOffset":20,"byteLength":12,"extensions":{{"EXT_meshopt_compression":{{"buffer":0,"byteOffset":{pos_len},"byteLength":{idx_len},"byteStride":2,"count":6,"mode":"{mode}"}}}}}}{unused_view}
+            ],
+            "accessors":[{{"bufferView":0,"componentType":5121,"count":5,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"}}],
+            "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}],
+            "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0
+        }}"#,
+            src_len = bin.len(),
+            dst_len = if unused { 36 } else { 32 },
+            pos_len = COMPRESSED_POS.len(),
+            idx_len = encoded_indices.len(),
+            mode = if triangle { "TRIANGLES" } else { "INDICES" }
+        );
+        let vertices = [0x12345678u32, 1, 7, 0xdeadbeef, 88];
+        let mut plain: Vec<u8> = vertices.into_iter().flat_map(u32::to_le_bytes).collect();
+        let indices: [u16; 6] = if triangle {
+            [0, 1, 2, 1, 3, 2]
+        } else {
+            [0, 1, 2, 2, 1, 3]
+        };
+        plain.extend(indices.into_iter().flat_map(u16::to_le_bytes));
+        (json, bin, plain)
+    }
+
+    #[test]
+    fn meshopt_thumbnail_matches_plain_and_skips_unused_views() {
+        let plain_json = r#"{
+            "asset":{"version":"2.0"},"extensionsRequired":["KHR_mesh_quantization"],
+            "buffers":[{"byteLength":32}],
+            "bufferViews":[{"buffer":0,"byteLength":20,"byteStride":4},{"buffer":0,"byteOffset":20,"byteLength":12}],
+            "accessors":[{"bufferView":0,"componentType":5121,"count":5,"type":"VEC3"},{"bufferView":1,"componentType":5123,"count":6,"type":"SCALAR"}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+            "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
+        }"#;
+        for tagged in [false, true] {
+            for triangle in [false, true] {
+                for unused in [false, true] {
+                    let (json, bin, plain) = meshopt_fixture(tagged, triangle, unused);
+                    let expected = render_glb(&glb(plain_json, &plain), 64, fresh()).unwrap();
+                    let actual = render_glb(&glb(&json, &bin), 64, fresh()).unwrap();
+                    assert_eq!(expected, actual);
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn meshopt_huge_needed_view_rejected_before_decode_or_allocation() {
+        let (json, bin, _) = meshopt_fixture(true, true, false);
+        let big = MAX_MESHOPT_VIEW_BYTES + 4;
+        let json = json
+            .replace(r#""byteLength":32,"extensions""#, &format!(r#""byteLength":{},"extensions""#, big + 12))
+            .replace(r#""byteLength":20,"byteStride":4"#, &format!(r#""byteLength":{big},"byteStride":4"#))
+            .replace(r#""count":5,"mode":"ATTRIBUTES""#, &format!(r#""count":{},"mode":"ATTRIBUTES""#, big / 4))
+            .replace(r#""byteOffset":20,"byteLength":12"#, &format!(r#""byteOffset":{big},"byteLength":12"#));
+        assert_eq!(render_glb(&glb(&json, &bin), 64, fresh()), Err(ThumbError::TooLarge));
+    }
+
+    #[test]
+    fn meshopt_invalid_metadata_stream_and_deadline_fail_closed() {
+        let (json, mut bin, _) = meshopt_fixture(true, true, false);
+        for bad in [
+            json.replace(r#""count":5"#, r#""count":6"#),
+            json.replace(
+                r#""byteStride":4,"count":5"#,
+                r#""byteStride":260,"count":5"#,
+            ),
+            json.replace(r#""mode":"ATTRIBUTES""#, r#""mode":"INVALID""#),
+            json.replace(r#""buffer":0,"byteLength":"#, r#""buffer":1,"byteLength":"#),
+            json.replace(
+                r#""extensionsRequired":["EXT_meshopt_compression","KHR_mesh_quantization"]"#,
+                r#""extensionsRequired":["KHR_mesh_quantization"]"#,
+            ),
+            json.replace(
+                r#""byteOffset":20,"byteLength":12"#,
+                r#""byteOffset":0,"byteLength":12"#,
+            ),
+            json.replace(
+                r#""byteLength":32,"extensions""#,
+                r#""byteLength":999999999,"extensions""#,
+            ),
+        ] {
+            assert_ne!(bad, json);
+            assert!(render_glb(&glb(&bad, &bin), 64, fresh()).is_err());
+        }
+        // Uncompressed view must never read placeholder bytes.
+        let mut bad_root = json::parse(&json).unwrap();
+        let Json::Obj(fields) = &mut bad_root else {
+            panic!("fixture root")
+        };
+        let Json::Arr(views) = &mut fields
+            .iter_mut()
+            .find(|(k, _)| k == "bufferViews")
+            .unwrap()
+            .1
+        else {
+            panic!("fixture views")
+        };
+        let Json::Obj(view) = &mut views[0] else {
+            panic!("fixture view")
+        };
+        view.retain(|(k, _)| k != "extensions");
+        assert!(render_glb(&glb(&bad_root.stringify(), &bin), 64, fresh()).is_err());
+        bin[0] = 0;
+        assert!(render_glb(&glb(&json, &bin), 64, fresh()).is_err());
+        assert_eq!(
+            render_glb(&glb(&json, &bin), 64, Deadline::after(Duration::ZERO)),
+            Err(ThumbError::Timeout)
+        );
     }
 
     #[test]

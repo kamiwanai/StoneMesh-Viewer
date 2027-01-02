@@ -16,8 +16,8 @@
   `DllGetClassObject`/`DllCanUnloadNow`.
 - `register.ps1`, `unregister.ps1` — опциональная регистрация только в
   `HKCU\Software\Classes`; только с явным `-ConfirmWrite`.
-- `Cargo.toml` — только `windows = "=0.58.0"` с нужными features, без новых
-  зависимостей и без фоновых процессов/индексации/собственного кэша.
+- `Cargo.toml`: Windows COM/GDI bindings + pinned scalar Rust meshoptimizer-rs 0.2.21
+  (no SIMD, no C++ toolchain, one pure Rust libm dependency).
 
 ## COM-контракт
 
@@ -47,15 +47,16 @@
 | Время на чтение+разбор+рендер | 1500 ms (deadline-проверки в pre-scan, циклах чтения и рендера) |
 | Вершины / треугольники | 200 000 / 300 000 |
 | Accessor count | 900 000; bufferViews <= 8192; accessors <= 4096 |
+| Meshopt | 8 MiB per required decoded view; 16 MiB total per thumbnail (geometry only), 1 physical BIN + up to 15 logical buffers, <=512 MiB total declarations |
 | Узлы / глубина / примитивы | 4096 / 64 / 4096 |
 | Размер миниатюры | 1..1024 px (больше — обрезается до 1024), внутренний буфер <= 512² при 2x SS |
-| Память | вход <= 32 MiB + JSON-дерево <= ~100k значений + геометрия + пиксели <= ~8 MiB |
+| Память | вход <= 32 MiB + JSON-дерево <= ~100k значений + геометрия + пиксели <= ~8 MiB + 16 MiB decoded geometry (meshopt only) |
 
 GLB-прототип: только треугольные примитивы (`mode` 4; остальные пропускаются),
 `POSITION` float VEC3 или целочисленный VEC3 с `KHR_mesh_quantization` (с учётом normalized и node TRS/matrix), индексы u8/u16/u32 или non-indexed, узлы `matrix`/TRS,
 несколько примитивов/материалов (плоский `baseColorFactor`). Текстуры, нормали,
 анимации, скины, морфы игнорируются. Внешние/встроенные через `uri` буферы,
-sparse POSITION/индексы и больше одного буфера отклоняются (fallback icon).
+sparse POSITION/indices are rejected. Additional URI-less buffers are accepted only as logical EXT_meshopt_compression placeholders in a meshopt-required GLB. The DLL decodes only POSITION / indices views using bounded scalar Rust, never allocates the full fallback buffer or unused UV/normal/texture data. The existing timeout and geometry caps still apply; large models return the ordinary icon.
 `.gltf`, `.fbx`, `.obj` этим DLL **не поддерживаются** и регистрировать его для
 них нельзя до реализации и проверки.
 

@@ -34,6 +34,10 @@ struct PassTarget {
     ds: ID3D11DepthStencilView,
     staging: ID3D11Texture2D,
 }
+pub struct SnapshotTarget {
+    size: (u32, u32),
+    pass: PassTarget,
+}
 pub struct Renderer {
     pub device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -60,6 +64,18 @@ pub struct LineBatch {
     capacity: usize,
     count: u32,
 }
+struct GpuVariant {
+    ids: Vec<usize>,
+    style: MaterialStyle,
+    map: Option<ID3D11ShaderResourceView>,
+    /// Static vertices share the original buffer unless alternate UVs are necessary.
+    buffer: Option<ID3D11Buffer>,
+    /// Dynamic skin UVs are updated in its existing vertex buffer.
+    uvs: Option<Vec<[f32; 2]>>,
+}
+fn selected_variant(variants: &[GpuVariant], id: Option<usize>) -> Option<&GpuVariant> {
+    id.and_then(|id| variants.iter().find(|v| v.ids.contains(&id)))
+}
 pub struct Batch {
     buffer: ID3D11Buffer,
     count: u32,
@@ -71,6 +87,7 @@ pub struct Batch {
     alpha_factor: f32,
     wrap_s: WrapMode,
     wrap_t: WrapMode,
+    variants: Vec<GpuVariant>,
 }
 pub struct Scene {
     batches: Vec<Batch>,
@@ -83,6 +100,7 @@ pub struct Scene {
     pub textured_parts: usize,
     pub fit: f32,
     pub meta: ModelMeta,
+    pub variant_ids: Vec<usize>,
 }
 struct SkinBatch {
     buffer: ID3D11Buffer,
@@ -96,10 +114,12 @@ struct SkinBatch {
     alpha_factor: f32,
     wrap_s: WrapMode,
     wrap_t: WrapMode,
+    variants: Vec<GpuVariant>,
 }
 pub struct SkinScene {
     batches: Vec<SkinBatch>,
     pub fit: f32,
+    pub variant: Option<usize>,
 }
 #[derive(Default)]
 pub struct SkinUpdateBuffers {
@@ -782,7 +802,9 @@ impl Renderer {
                     .try_reserve_exact(needed)
                     .map_err(|_| Error::from(E_OUTOFMEMORY))?;
             }
-            let uvs = mesh.uvs.as_deref();
+            let uvs = selected_variant(&batch.variants, skin.variant)
+                .and_then(|v| v.uvs.as_deref())
+                .or(mesh.uvs.as_deref());
             for &index in &mesh.indices {
                 let index = index as usize;
                 let position = *buffers
@@ -824,6 +846,7 @@ impl Renderer {
         ds: &ID3D11DepthStencilView,
         scene: Option<&Scene>,
         skin_scene: Option<&SkinScene>,
+        variant: Option<usize>,
         cam: Camera,
         textured: bool,
         edges: bool,
@@ -857,19 +880,43 @@ impl Renderer {
                     if skin_scene.is_some() && batch.skinned {
                         continue;
                     }
-                    let map = if textured { batch.map.clone() } else { None };
-                    let [r, g, bv] = if textured { batch.color } else { [0.88; 3] };
+                    let alternate = selected_variant(&batch.variants, variant);
+                    let map = if textured {
+                        alternate.map_or_else(|| batch.map.clone(), |v| v.map.clone())
+                    } else {
+                        None
+                    };
+                    let [r, g, bv] = if textured {
+                        alternate.map_or(batch.color, |v| v.style.color)
+                    } else {
+                        [0.88; 3]
+                    };
                     data[3] = [r, g, bv, if map.is_some() { 1. } else { 0. }];
-                    data[4] =
-                        alpha_params(batch.alpha_mode, batch.alpha_cutoff, batch.alpha_factor);
-                    let sampler = self.samplers[sampler_index(batch.wrap_s, batch.wrap_t)].clone();
+                    data[4] = if let Some(v) = alternate {
+                        alpha_params(
+                            v.style.alpha_mode,
+                            v.style.alpha_cutoff,
+                            v.style.alpha_factor,
+                        )
+                    } else {
+                        alpha_params(batch.alpha_mode, batch.alpha_cutoff, batch.alpha_factor)
+                    };
+                    let (wrap_s, wrap_t) = alternate.map_or((batch.wrap_s, batch.wrap_t), |v| {
+                        (v.style.wrap_s, v.style.wrap_t)
+                    });
+                    let sampler = self.samplers[sampler_index(wrap_s, wrap_t)].clone();
                     ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
                     ctx.UpdateSubresource(&self.params, 0, None, data.as_ptr().cast(), 0, 0);
                     ctx.PSSetShaderResources(0, Some(&[map]));
                     ctx.IASetVertexBuffers(
                         0,
                         1,
-                        Some(&Some(batch.buffer.clone())),
+                        Some(&Some(
+                            alternate
+                                .and_then(|v| v.buffer.as_ref())
+                                .unwrap_or(&batch.buffer)
+                                .clone(),
+                        )),
                         Some(&(size_of::<Vertex>() as u32)),
                         Some(&0),
                     );
@@ -881,12 +928,31 @@ impl Renderer {
                     if batch.count == 0 {
                         continue;
                     }
-                    let map = if textured { batch.map.clone() } else { None };
-                    let [r, g, bv] = if textured { batch.color } else { [0.88; 3] };
+                    let alternate = selected_variant(&batch.variants, variant);
+                    let map = if textured {
+                        alternate.map_or_else(|| batch.map.clone(), |v| v.map.clone())
+                    } else {
+                        None
+                    };
+                    let [r, g, bv] = if textured {
+                        alternate.map_or(batch.color, |v| v.style.color)
+                    } else {
+                        [0.88; 3]
+                    };
                     data[3] = [r, g, bv, if map.is_some() { 1. } else { 0. }];
-                    data[4] =
-                        alpha_params(batch.alpha_mode, batch.alpha_cutoff, batch.alpha_factor);
-                    let sampler = self.samplers[sampler_index(batch.wrap_s, batch.wrap_t)].clone();
+                    data[4] = if let Some(v) = alternate {
+                        alpha_params(
+                            v.style.alpha_mode,
+                            v.style.alpha_cutoff,
+                            v.style.alpha_factor,
+                        )
+                    } else {
+                        alpha_params(batch.alpha_mode, batch.alpha_cutoff, batch.alpha_factor)
+                    };
+                    let (wrap_s, wrap_t) = alternate.map_or((batch.wrap_s, batch.wrap_t), |v| {
+                        (v.style.wrap_s, v.style.wrap_t)
+                    });
+                    let sampler = self.samplers[sampler_index(wrap_s, wrap_t)].clone();
                     ctx.PSSetSamplers(0, Some(&[Some(sampler)]));
                     ctx.UpdateSubresource(&self.params, 0, None, data.as_ptr().cast(), 0, 0);
                     ctx.PSSetShaderResources(0, Some(&[map]));
@@ -934,6 +1000,7 @@ impl Renderer {
         (w, h): (u32, u32),
         scene: Option<&Scene>,
         skin_scene: Option<&SkinScene>,
+        variant: Option<usize>,
         cam: Camera,
         textured: bool,
         edges: bool,
@@ -955,6 +1022,7 @@ impl Renderer {
             ds,
             scene,
             skin_scene,
+            variant,
             cam,
             textured,
             edges,
@@ -979,70 +1047,44 @@ impl Renderer {
         &self,
         (w, h): (u32, u32),
         scene: &Scene,
+        skin: Option<&SkinScene>,
+        variant: Option<usize>,
         cam: Camera,
         textured: bool,
         edges: bool,
     ) -> Result<Vec<u8>> {
-        let mut color = None;
-        self.device.CreateTexture2D(
-            &tex_desc(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET),
-            None,
-            Some(&mut color),
-        )?;
-        let color = color.unwrap();
-        let mut rt = None;
-        self.device
-            .CreateRenderTargetView(&color, None, Some(&mut rt))?;
-        let mut depth = None;
-        self.device.CreateTexture2D(
-            &tex_desc(
-                w,
-                h,
-                DXGI_FORMAT_D24_UNORM_S8_UINT,
-                D3D11_BIND_DEPTH_STENCIL,
-            ),
-            None,
-            Some(&mut depth),
-        )?;
-        let mut ds = None;
-        self.device
-            .CreateDepthStencilView(depth.as_ref().unwrap(), None, Some(&mut ds))?;
-        let mut desc = tex_desc(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_SHADER_RESOURCE);
-        desc.Usage = D3D11_USAGE_STAGING;
-        desc.BindFlags = 0;
-        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
-        let mut staging = None;
-        self.device
-            .CreateTexture2D(&desc, None, Some(&mut staging))?;
-        let staging = staging.unwrap();
+        let target = self.snapshot_target((w, h))?;
+        self.snapshot_frame(&target, scene, skin, variant, cam, textured, edges)
+    }
+
+    pub unsafe fn snapshot_target(&self, size: (u32, u32)) -> Result<SnapshotTarget> {
+        let pass = self.pass_target(size.0, size.1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+        Ok(SnapshotTarget { size, pass })
+    }
+
+    pub unsafe fn snapshot_frame(
+        &self,
+        target: &SnapshotTarget,
+        scene: &Scene,
+        skin: Option<&SkinScene>,
+        variant: Option<usize>,
+        cam: Camera,
+        textured: bool,
+        edges: bool,
+    ) -> Result<Vec<u8>> {
         self.render_scene(
-            (w, h),
-            rt.as_ref().unwrap(),
-            ds.as_ref().unwrap(),
+            target.size,
+            &target.pass.rt,
+            &target.pass.ds,
             Some(scene),
-            None,
+            skin,
+            variant,
             cam,
             textured,
             edges,
             None,
         );
-        self.ctx.CopyResource(&staging, &color);
-        self.ctx.Flush();
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        self.ctx
-            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        let row = w as usize * 4;
-        let mut pixels = vec![0u8; row * h as usize];
-        let src = mapped.pData.cast::<u8>();
-        for y in 0..h as usize {
-            std::ptr::copy_nonoverlapping(
-                src.add(y * mapped.RowPitch as usize),
-                pixels.as_mut_ptr().add(y * row),
-                row,
-            );
-        }
-        self.ctx.Unmap(&staging, 0);
-        Ok(pixels)
+        self.read_rgba8(&target.pass, target.size.0, target.size.1)
     }
 
     unsafe fn pass_target(&self, w: u32, h: u32, fmt: DXGI_FORMAT) -> Result<PassTarget> {
@@ -1503,6 +1545,48 @@ pub unsafe fn upload(
             Some(&mut buffer),
         )
         .map_err(|e| e.to_string())?;
+        let mut variants = Vec::new();
+        for v in part.variants {
+            if stale() {
+                return Err(tr("Cancelled", "Отменено").into());
+            }
+            let map = v.style.texture.and_then(|i| maps.get(i)?.clone());
+            let alternate_buffer = if let Some(uvs) = v.uvs {
+                if uvs.len() != part.vertices.len() {
+                    continue;
+                }
+                let mut vertices = part.vertices.clone();
+                for (vertex, uv) in vertices.iter_mut().zip(uvs) {
+                    vertex.uv = uv;
+                }
+                let mut b = None;
+                d.CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: n as u32,
+                        Usage: D3D11_USAGE_IMMUTABLE,
+                        BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: vertices.as_ptr().cast(),
+                        ..Default::default()
+                    }),
+                    Some(&mut b),
+                )
+                .map_err(|e| e.to_string())?;
+                bytes += n;
+                b
+            } else {
+                None
+            };
+            variants.push(GpuVariant {
+                ids: v.ids,
+                style: v.style,
+                map,
+                buffer: alternate_buffer,
+                uvs: None,
+            });
+        }
         batches.push(Batch {
             buffer: buffer.unwrap(),
             count: part.vertices.len() as _,
@@ -1514,8 +1598,16 @@ pub unsafe fn upload(
             alpha_factor: part.alpha_factor,
             wrap_s: part.wrap_s,
             wrap_t: part.wrap_t,
+            variants,
         });
     }
+    let mut variant_ids: Vec<_> = batches
+        .iter()
+        .flat_map(|b| b.variants.iter())
+        .flat_map(|v| v.ids.iter().copied())
+        .collect();
+    variant_ids.sort_unstable();
+    variant_ids.dedup();
     let textured_parts = batches.iter().filter(|b| b.map.is_some()).count();
     let parts = batches.len();
     Ok(Scene {
@@ -1529,6 +1621,7 @@ pub unsafe fn upload(
         textured_parts,
         fit,
         meta,
+        variant_ids,
     })
 }
 
@@ -1571,6 +1664,7 @@ pub unsafe fn build_skin_scene(
 ) -> std::result::Result<SkinScene, String> {
     let stale = || checkpoint().is_err();
     let (maps, _image_bytes) = upload_skin_maps(device, assets.images, &stale)?;
+    let mut mesh_variants = assets.mesh_variants.into_iter();
     let default_material = SkinMaterial {
         color: [0.8; 3],
         texture: None,
@@ -1582,6 +1676,7 @@ pub unsafe fn build_skin_scene(
     };
     let mut batches = Vec::new();
     for (mesh_index, mesh) in rig.meshes.iter().enumerate() {
+        let mesh_variant = mesh_variants.next().unwrap_or_default();
         if stale() {
             return Err(tr("Cancelled", "Отменено").into());
         }
@@ -1614,6 +1709,16 @@ pub unsafe fn build_skin_scene(
                 Some(&mut buffer),
             )
             .map_err(|error| error.to_string())?;
+        let variants = mesh_variant
+            .into_iter()
+            .map(|v| GpuVariant {
+                ids: v.ids,
+                style: v.style,
+                map: v.style.texture.and_then(|i| maps.get(i)?.clone()),
+                buffer: None,
+                uvs: v.uvs,
+            })
+            .collect();
         batches.push(SkinBatch {
             buffer: buffer.unwrap(),
             capacity: vertex_count,
@@ -1626,9 +1731,14 @@ pub unsafe fn build_skin_scene(
             alpha_factor: material.alpha_factor,
             wrap_s: material.wrap_s,
             wrap_t: material.wrap_t,
+            variants,
         });
     }
-    Ok(SkinScene { batches, fit: 0.0 })
+    Ok(SkinScene {
+        batches,
+        fit: 0.0,
+        variant: None,
+    })
 }
 
 // Render-facing entry point for paired comparison: normalizes a raw source model

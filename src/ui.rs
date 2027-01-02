@@ -1,9 +1,11 @@
 use crate::{
     api::{self, ApiEndpoint},
     blender,
+    browser::{Browser, Edit as BrowserEdit, Layout as BrowserLayout, Sort, FORMATS},
     compare::{
         self, CompareError, CompareLimits, CompareOptions, CompareStatus, PixelRect, ViewComparison,
     },
+    gif_export,
     graphics::{self, Camera, CommonFrame, ComparePasses, LineBatch, Renderer, Scene, SIDE},
     hotkeys::{Command, Key, Mode},
     i18n::{tr, tr_owned, Lang},
@@ -36,7 +38,10 @@ use windows::{
             Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED},
             Threading::{AttachThreadInput, GetCurrentThreadId},
         },
-        UI::{Controls::Dialogs::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+        UI::{
+            Controls::Dialogs::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*,
+            WindowsAndMessaging::*,
+        },
     },
 };
 const TILE: i32 = 152;
@@ -132,19 +137,24 @@ fn dir_text_x(w: i32) -> i32 {
     }
 }
 unsafe fn draw_close(dc: HDC, w: i32, hover: bool) {
-    fill(dc, close_rect(w), if hover { 0x606060 } else { 0x303030 });
-    let pen = CreatePen(PS_SOLID, 2, COLORREF(0xffffff));
+    draw_close_at(dc, close_rect(w), hover, 7, 2);
+}
+unsafe fn draw_close_at(dc: HDC, r: RECT, hover: bool, radius: i32, stroke: i32) {
+    fill(dc, r, if hover { 0x606060 } else { 0x303030 });
+    let pen = CreatePen(PS_SOLID, stroke, COLORREF(0xffffff));
     let old = SelectObject(dc, pen);
-    let (x, y) = (w - CLOSE_W / 2, HEADER_H / 2);
-    for d in [-7, 7] {
-        let _ = MoveToEx(dc, x - 7, y - d, None);
-        let _ = LineTo(dc, x + 7, y + d);
+    let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    for d in [-radius, radius] {
+        let _ = MoveToEx(dc, x - radius, y - d, None);
+        let _ = LineTo(dc, x + radius, y + d);
     }
     SelectObject(dc, old);
     let _ = DeleteObject(pen);
 }
 unsafe fn draw_gear(dc: HDC, w: i32, hover: bool) {
-    let r = gear_rect(w);
+    draw_gear_at(dc, gear_rect(w), hover, 1.0);
+}
+unsafe fn draw_gear_at(dc: HDC, r: RECT, hover: bool, scale: f32) {
     let background = if hover { 0x383838 } else { 0x181818 };
     if hover {
         fill(dc, r, background);
@@ -158,6 +168,7 @@ unsafe fn draw_gear(dc: HDC, w: i32, hover: bool) {
         let shape = [(-0.30, 6.2), (-0.18, 9.2), (0.18, 9.2), (0.30, 6.2)];
         for (corner, (offset, radius)) in shape.into_iter().enumerate() {
             let angle = center + offset * step;
+            let radius = radius * scale;
             points[tooth * 4 + corner] = POINT {
                 x: cx + (angle.cos() * radius).round() as i32,
                 y: cy + (angle.sin() * radius).round() as i32,
@@ -173,7 +184,8 @@ unsafe fn draw_gear(dc: HDC, w: i32, hover: bool) {
     let hole_brush = CreateSolidBrush(COLORREF(background));
     let old_hole_pen = SelectObject(dc, hole_pen);
     let old_hole_brush = SelectObject(dc, hole_brush);
-    let _ = Ellipse(dc, cx - 3, cy - 3, cx + 4, cy + 4);
+    let r = (3.0 * scale).round().max(1.0) as i32;
+    let _ = Ellipse(dc, cx - r, cy - r, cx + r + 1, cy + r + 1);
     SelectObject(dc, old_hole_pen);
     SelectObject(dc, old_hole_brush);
     let _ = DeleteObject(hole_pen);
@@ -245,6 +257,7 @@ const PAIR_COMPARE_DONE: u32 = WM_APP + 32;
 const PASTE_DONE: u32 = WM_APP + 33;
 const RIG_DONE: u32 = WM_APP + 34;
 const RIG_TIMER: usize = 2;
+const GIF_TIMER: usize = 3;
 const PAIR_COMPARE_LONG_SIDE: u32 = 768;
 const PAIR_INFO_H: i32 = 84;
 const REPORT_VISIBLE_ROWS: usize = 4;
@@ -287,6 +300,7 @@ unsafe fn choose_file(
     save: bool,
     def_ext: PCWSTR,
     default_name: &str,
+    prompt_overwrite: bool,
 ) -> Option<PathBuf> {
     let mut file = [0u16; 32768];
     for (index, unit) in default_name.encode_utf16().enumerate() {
@@ -294,11 +308,14 @@ unsafe fn choose_file(
             file[index] = unit;
         }
     }
-    let flags = if save {
+    let mut flags = if save {
         OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT
     } else {
         OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER | OFN_DONTADDTORECENT
     };
+    if save && prompt_overwrite {
+        flags |= OFN_OVERWRITEPROMPT;
+    }
     let mut ofn = OPENFILENAMEW {
         lStructSize: size_of::<OPENFILENAMEW>() as _,
         hwndOwner: hwnd,
@@ -325,7 +342,14 @@ unsafe fn choose_file(
 }
 
 pub unsafe fn pick(hwnd: HWND) -> Option<PathBuf> {
-    choose_file(hwnd, Lang::current().filter(), false, PCWSTR::null(), "")
+    choose_file(
+        hwnd,
+        Lang::current().filter(),
+        false,
+        PCWSTR::null(),
+        "",
+        false,
+    )
 }
 
 unsafe fn pick_report(hwnd: HWND) -> Option<PathBuf> {
@@ -335,6 +359,7 @@ unsafe fn pick_report(hwnd: HWND) -> Option<PathBuf> {
         false,
         PCWSTR::null(),
         "",
+        false,
     )
 }
 
@@ -346,6 +371,7 @@ unsafe fn pick_journal(hwnd: HWND) -> Option<PathBuf> {
         true,
         w!("jsonl"),
         lang.journal_default_name(),
+        false,
     )
 }
 fn name(p: &Path) -> String {
@@ -436,6 +462,13 @@ impl<const N: usize> std::fmt::Write for Utf16Text<N> {
             }
         }
         Ok(())
+    }
+}
+fn selection_camera(previous: Camera) -> Camera {
+    Camera {
+        yaw: previous.yaw,
+        pitch: previous.pitch,
+        ..Camera::default()
     }
 }
 fn model_label(path: Option<&Path>, pair: bool, panel: bool) -> Option<String> {
@@ -575,6 +608,18 @@ enum RigState {
         message: String,
     },
 }
+struct GifJob {
+    writer: gif_export::Writer,
+    target: graphics::SnapshotTarget,
+    plan: gif_export::Plan,
+    index: u32,
+    saved_playback: rig_ui::RigPlayback,
+    camera: Camera,
+    textured: bool,
+    edges: bool,
+    filename: String,
+    variant: Option<usize>,
+}
 struct View {
     hwnd: HWND,
     lib: Library,
@@ -585,6 +630,12 @@ struct View {
     start: usize,
     direction: isize,
     panel: bool,
+    browser: bool,
+    browser_state: Browser,
+    browser_edit: Option<(HWND, BrowserEdit)>,
+    browser_status: String,
+    browser_dpi: u32,
+    browser_font: HFONT,
     hover: (i32, i32),
     full: bool,
     edges: bool,
@@ -632,6 +683,12 @@ struct View {
     rig_last_tick: Option<Instant>,
     rig_scrubbing: bool,
     rig_message: Option<String>,
+    gif_job: Option<GifJob>,
+    gif_base_camera: bool,
+    gif_status: String,
+    material_variant: Option<usize>,
+    variant_open: bool,
+    variant_scroll: usize,
     blender_tip: Option<blender::Tooltip>,
 }
 fn json_number(value: f32) -> Json {
@@ -1330,6 +1387,17 @@ impl View {
                         ]),
                     ),
                     ("materials".into(), json_strings(&meta.material_names)),
+                    (
+                        "material_variants".into(),
+                        Json::Arr(
+                            scene
+                                .variant_ids
+                                .iter()
+                                .filter_map(|&id| meta.material_variants.get(id).cloned())
+                                .map(Json::Str)
+                                .collect(),
+                        ),
+                    ),
                     ("textures".into(), Json::Arr(textures)),
                     (
                         "missing_textures".into(),
@@ -1387,7 +1455,44 @@ impl View {
                 "view".into(),
                 Json::Obj(vec![
                     ("textures".into(), Json::Bool(self.textures)),
+                    ("browser".into(), Json::Bool(self.browser)),
+                    ("client_width".into(), Json::Num(self.w as f64)),
+                    ("client_height".into(), Json::Num(self.h as f64)),
+                    ("browser_dpi".into(), Json::Num(self.browser_dpi as f64)),
+                    (
+                        "browser_columns".into(),
+                        Json::Num(self.browser_dims().0 as f64),
+                    ),
+                    (
+                        "browser_rows".into(),
+                        Json::Num(self.browser_dims().1 as f64),
+                    ),
+                    (
+                        "browser_matches".into(),
+                        Json::Num(self.browser_state.entries.len() as f64),
+                    ),
+                    (
+                        "browser_search".into(),
+                        Json::Str(self.browser_state.search.clone()),
+                    ),
+                    ("browser_list".into(), Json::Bool(self.browser_state.list)),
                     ("edges".into(), Json::Bool(self.edges)),
+                    (
+                        "material_variant".into(),
+                        self.material_variant
+                            .and_then(|id| {
+                                self.lib
+                                    .get(self.idx)?
+                                    .as_ref()
+                                    .ok()?
+                                    .meta
+                                    .material_variants
+                                    .get(id)
+                                    .cloned()
+                            })
+                            .map(Json::Str)
+                            .unwrap_or(Json::Null),
+                    ),
                 ]),
             ),
         ])
@@ -1508,6 +1613,13 @@ impl View {
                 false,
             );
         }
+        // MCP/API open and step promise default framing; interactive navigation
+        // alone retains orbit. Explicit API paths must not be hidden by a UI filter.
+        self.cam = Camera::default();
+        if self.browser {
+            self.browser_state.search.clear();
+            self.browser_state.format = 0;
+        }
         unsafe { self.folder(path) };
         (api::Response::json(200, &self.info_json()), true)
     }
@@ -1538,6 +1650,12 @@ impl View {
         if delta != 0 {
             let count = self.lib.files.len() as i64;
             let target = (self.idx as i64 + delta).rem_euclid(count) as usize;
+            self.cam = Camera::default();
+            if self.browser && !self.browser_state.entries.contains(&target) {
+                self.browser_state.search.clear();
+                self.browser_state.format = 0;
+                self.browser_state.rebuild(&self.lib.files);
+            }
             unsafe { self.select(target, if delta < 0 { -1 } else { 1 }) };
         }
         (api::Response::json(200, &self.info_json()), delta != 0)
@@ -1620,12 +1738,87 @@ impl View {
         }
     }
 
+    // Explicit, local-only browser capture: model screenshots remain model-only by default.
+    unsafe fn browser_png(&self) -> Result<Vec<u8>> {
+        let w = self.w;
+        let h = self.h;
+        if !self.browser
+            || w <= 0
+            || h <= 0
+            || w > 4096
+            || h > 4096
+            || (w as i64 * h as i64) > 8_388_608
+        {
+            return Err(E_INVALIDARG.into());
+        }
+        let dc = CreateCompatibleDC(None);
+        if dc.is_invalid() {
+            return Err(Error::from_win32());
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as _,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let image = match CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bm) => bm,
+            Err(e) => {
+                let _ = DeleteDC(dc);
+                return Err(e);
+            }
+        };
+        if bits.is_null() {
+            let _ = DeleteObject(image);
+            let _ = DeleteDC(dc);
+            return Err(E_FAIL.into());
+        }
+        let old = SelectObject(dc, image);
+        self.paint(dc);
+        let _ = GdiFlush();
+        let mut rgba =
+            std::slice::from_raw_parts(bits.cast::<u8>(), w as usize * h as usize * 4).to_vec();
+        SelectObject(dc, old);
+        let _ = DeleteObject(image);
+        let _ = DeleteDC(dc);
+        for p in rgba.chunks_exact_mut(4) {
+            p.swap(0, 2);
+            p[3] = 255;
+        }
+        crate::graphics::encode_png(w as u32, h as u32, &rgba)
+    }
     fn api_screenshot(
         &mut self,
         request: &api::Request,
         query: bool,
         renderer: &mut Renderer,
     ) -> (api::Response, bool) {
+        if query
+            && request
+                .query
+                .iter()
+                .any(|(k, v)| k == "browser" && v == "true")
+        {
+            if !self.browser {
+                return (
+                    api::Response::error(409, "browser_closed", "open the file browser first"),
+                    false,
+                );
+            }
+            return (
+                match unsafe { self.browser_png() } {
+                    Ok(png) => api::Response::png(png),
+                    Err(e) => api::Response::error(500, "render_error", e.to_string()),
+                },
+                false,
+            );
+        }
         let options = if query {
             api::ShotOptions::from_query(&request.query)
         } else {
@@ -1668,7 +1861,25 @@ impl View {
                     )
                 }
             };
-            match unsafe { renderer.snapshot((w, h), scene, self.cam, textured, edges) } {
+            let skin = if self.rig_mode && !self.pair {
+                match &self.rig_state {
+                    RigState::Ready { skin, .. } => skin.as_ref(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            match unsafe {
+                renderer.snapshot(
+                    (w, h),
+                    scene,
+                    skin,
+                    self.material_variant,
+                    self.cam,
+                    textured,
+                    edges,
+                )
+            } {
                 Ok(rgba) => rgba,
                 Err(error) => {
                     return (
@@ -1753,6 +1964,20 @@ impl View {
         } else {
             request.path.as_str()
         };
+        if self.gif_job.is_some()
+            && !matches!(
+                (method, path),
+                (
+                    "GET",
+                    "/health" | "/v1/health" | "/v1/info" | "/v1/models" | "/v1/capabilities"
+                )
+            )
+        {
+            return (
+                api::Response::error(409, "gif_export_busy", "GIF export is running"),
+                false,
+            );
+        }
         match (method, path) {
             ("GET", "/health" | "/v1/health") => {
                 let value = Json::Obj(vec![
@@ -1814,15 +2039,325 @@ impl View {
         }
     }
 
-    fn visible(&self) -> std::ops::Range<usize> {
-        self.start..if self.panel {
-            self.start + ((self.w + TILE - 1) / TILE) as usize
+    fn browser_layout(&self) -> BrowserLayout {
+        BrowserLayout::new(self.w, self.h, self.browser_dpi, self.browser_state.list)
+    }
+    fn browser_left(&self) -> i32 {
+        self.browser_layout().left()
+    }
+    fn browser_top(&self) -> i32 {
+        self.browser_layout().top()
+    }
+    fn browser_dims(&self) -> (usize, usize) {
+        self.browser_layout().dimensions()
+    }
+    fn browser_max_start(&self) -> usize {
+        let (cols, rows) = self.browser_dims();
+        self.browser_state
+            .entries
+            .len()
+            .div_ceil(cols)
+            .saturating_sub(rows)
+            * cols
+    }
+    fn browser_keep_selected(&mut self) {
+        self.browser_state.sidebar_scroll = self.browser_state.sidebar_scroll.min(
+            self.browser_state
+                .places
+                .len()
+                .saturating_sub(self.browser_sidebar_rows()),
+        );
+        let (cols, rows) = self.browser_dims();
+        self.start = (self.start / cols * cols).min(self.browser_max_start());
+        if let Some(pos) = self
+            .browser_state
+            .entries
+            .iter()
+            .position(|&i| i == self.idx)
+        {
+            if pos < self.start || pos >= self.start + cols * rows {
+                self.start = (pos / cols * cols).min(self.browser_max_start());
+            }
+        }
+    }
+    fn browser_hit(&self, x: i32, y: i32) -> Option<usize> {
+        let offset = self.browser_layout().cell(x, y)?;
+        self.browser_state.entries.get(self.start + offset).copied()
+    }
+    fn browser_has_selection(&self) -> bool {
+        !self.browser || self.browser_state.entries.contains(&self.idx)
+    }
+    unsafe fn browser_rebuild(&mut self) {
+        self.browser_state.rebuild(&self.lib.files);
+        self.start = 0;
+        if !self.browser_has_selection() {
+            if let Some(i) = self.browser_state.entries.first().copied() {
+                self.select(i, 1);
+                return;
+            }
+        }
+        self.browser_keep_selected();
+        self.plan();
+    }
+    fn browser_preview_top(&self) -> i32 {
+        self.browser_layout().preview_top()
+    }
+    fn browser_sidebar_rows(&self) -> usize {
+        self.browser_layout().sidebar_rows()
+    }
+    fn browser_address_rect(&self) -> RECT {
+        self.browser_layout().address()
+    }
+    fn browser_search_rect(&self) -> RECT {
+        self.browser_layout().search()
+    }
+    fn browser_button(&self, index: i32) -> RECT {
+        self.browser_layout().button(index)
+    }
+    fn browser_filter_button(&self, index: i32) -> RECT {
+        self.browser_layout().filter(index)
+    }
+    fn browser_active_font(&self) -> HFONT {
+        if self.browser_font.is_invalid() {
+            self.font
         } else {
-            self.start
+            self.browser_font
+        }
+    }
+    // Query the actual physical client, including hidden windows used by the local API.
+    // WM_SIZE is sent synchronously to WndProc, so this also runs before the next API call.
+    unsafe fn sync_view_metrics(&mut self) -> bool {
+        let mut r = RECT::default();
+        if GetClientRect(self.hwnd, &mut r).is_err() || r.right <= 0 || r.bottom <= 0 {
+            return false;
+        }
+        let dpi = GetDpiForWindow(self.hwnd);
+        let dpi = if dpi == 0 { 96 } else { dpi };
+        let resized = self.w != r.right || self.h != r.bottom;
+        let dpi_changed = self.browser_dpi != dpi;
+        if !resized && !dpi_changed {
+            return true;
+        }
+        self.w = r.right;
+        self.h = r.bottom;
+        self.browser_dpi = dpi;
+        if dpi_changed {
+            let font = CreateFontW(
+                -self.browser_layout().px(14),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                5,
+                0,
+                w!("Segoe UI"),
+            );
+            if !font.is_invalid() {
+                let old = self.browser_font;
+                self.browser_font = font;
+                if let Some((edit, _)) = self.browser_edit {
+                    SendMessageW(edit, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+                }
+                if !old.is_invalid() {
+                    let _ = DeleteObject(old);
+                }
+            }
+        }
+        if self.browser {
+            self.browser_keep_selected();
+            if let Some((edit, kind)) = self.browser_edit {
+                let r = if kind == BrowserEdit::Search {
+                    self.browser_search_rect()
+                } else {
+                    self.browser_address_rect()
+                };
+                let _ = SetWindowPos(
+                    edit,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        self.plan();
+        self.sync_blender_tooltip();
+        true
+    }
+    unsafe fn browser_close_edit(&mut self) {
+        if let Some((hwnd, _)) = self.browser_edit.take() {
+            let _ = DestroyWindow(hwnd);
+            let _ = SetFocus(self.hwnd);
+        }
+    }
+    unsafe fn browser_begin_edit(&mut self, kind: BrowserEdit) {
+        self.browser_close_edit();
+        let (r, value) = match kind {
+            BrowserEdit::Address => (
+                self.browser_address_rect(),
+                self.dir.to_string_lossy().into_owned(),
+            ),
+            BrowserEdit::Search => (
+                self.browser_search_rect(),
+                self.browser_state.search.clone(),
+            ),
+            BrowserEdit::NewFolder => (self.browser_address_rect(), String::new()),
+        };
+        let r = rect(r.left, r.top, r.right - r.left, r.bottom - r.top);
+        let style = WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(0x0080); // ES_AUTOHSCROLL
+        let Ok(hwnd) = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("EDIT"),
+            &HSTRING::from(value),
+            style,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            self.hwnd,
+            None,
+            None,
+            None,
+        ) else {
+            return;
+        };
+        SendMessageW(
+            hwnd,
+            WM_SETFONT,
+            WPARAM(self.browser_active_font().0 as usize),
+            LPARAM(1),
+        );
+        SendMessageW(hwnd, 0x00b1, WPARAM(0), LPARAM(-1)); // EM_SETSEL
+        let _ = SetFocus(hwnd);
+        self.browser_edit = Some((hwnd, kind));
+        self.browser_status = if kind == BrowserEdit::NewFolder {
+            self.lang.pick("New folder name (Enter)", "\u{041d}\u{0430}\u{0437}\u{0432}\u{0430}\u{043d}\u{0438}\u{0435} \u{043f}\u{0430}\u{043f}\u{043a}\u{0438} (Enter)").into()
+        } else {
+            String::new()
+        };
+    }
+    unsafe fn browser_commit_edit(&mut self) {
+        let Some((hwnd, kind)) = self.browser_edit else {
+            return;
+        };
+        let len = GetWindowTextLengthW(hwnd).clamp(0, 32767) as usize;
+        let mut buf = vec![0u16; len + 1];
+        let got = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+        let value = OsString::from_wide(&buf[..got.min(len)]);
+        self.browser_close_edit();
+        match kind {
+            BrowserEdit::Address => {
+                let p = PathBuf::from(&value);
+                let p = if p.is_absolute() { p } else { self.dir.join(p) };
+                if p.is_dir()
+                    || (p.is_file()
+                        && matches!(extension(&p).as_str(), "glb" | "gltf" | "fbx" | "obj"))
+                {
+                    self.folder(p);
+                } else {
+                    self.browser_status = self.lang.pick("Folder or model not found", "\u{041f}\u{0430}\u{043f}\u{043a}\u{0430} \u{0438}\u{043b}\u{0438} \u{043c}\u{043e}\u{0434}\u{0435}\u{043b}\u{044c} \u{043d}\u{0435} \u{043d}\u{0430}\u{0439}\u{0434}\u{0435}\u{043d}\u{0430}").into();
+                }
+            }
+            BrowserEdit::Search => {
+                self.browser_state.search = value.to_string_lossy().into_owned();
+                self.browser_rebuild();
+            }
+            BrowserEdit::NewFolder => {
+                let p = PathBuf::from(&value);
+                let valid = matches!(
+                    (p.components().next(), p.components().nth(1)),
+                    (Some(std::path::Component::Normal(_)), None)
+                ) && !value.to_string_lossy().ends_with(['.', ' '])
+                    && !value.to_string_lossy().contains([':', '/', '\\']);
+                if valid {
+                    match std::fs::create_dir(self.dir.join(p)) {
+                        Ok(()) => self.refresh(),
+                        Err(e) => self.browser_status = e.to_string(),
+                    }
+                } else {
+                    self.browser_status = self.lang.pick("Invalid folder name", "\u{041d}\u{0435}\u{0432}\u{0435}\u{0440}\u{043d}\u{043e}\u{0435} \u{0438}\u{043c}\u{044f}").into();
+                }
+            }
+        }
+    }
+    unsafe fn browser_history(&mut self, back: bool) {
+        let (from, to) = if back {
+            (
+                &mut self.browser_state.back,
+                &mut self.browser_state.forward,
+            )
+        } else {
+            (
+                &mut self.browser_state.forward,
+                &mut self.browser_state.back,
+            )
+        };
+        let Some(target) = from.pop() else {
+            return;
+        };
+        if !target.is_dir() {
+            self.browser_status = self.lang.pick("Folder unavailable", "\u{041f}\u{0430}\u{043f}\u{043a}\u{0430} \u{043d}\u{0435}\u{0434}\u{043e}\u{0441}\u{0442}\u{0443}\u{043f}\u{043d}\u{0430}").into();
+            return;
+        }
+        to.push(self.dir.clone());
+        self.browser_state.history_move = true;
+        self.folder(target);
+    }
+    unsafe fn toggle_browser(&mut self) {
+        self.browser_close_edit();
+        self.browser = !self.browser;
+        self.panel = self.browser;
+        self.hover = (-1, -1);
+        self.variant_open = false;
+        if self.browser {
+            if self.rig_mode {
+                self.cancel_rig_mode();
+            }
+            self.browser_state.refresh_meta(&self.lib.files);
+            self.browser_state.rebuild(&self.lib.files);
+            if !self.browser_has_selection() {
+                self.browser_state.search.clear();
+                self.browser_state.format = 0;
+            }
+            self.browser_state.refresh_places(&self.dir, &self.dirs);
+            self.browser_rebuild();
+        } else {
+            let cols = (self.w / TILE).max(1) as usize;
+            self.start = self
+                .idx
+                .saturating_sub(cols / 2)
+                .min(self.lib.files.len().saturating_sub(cols));
+        }
+        self.plan();
+        self.sync_blender_tooltip();
+    }
+    fn visible(&self) -> Vec<usize> {
+        if self.browser {
+            let (cols, rows) = self.browser_dims();
+            self.browser_state
+                .entries
+                .iter()
+                .skip(self.start)
+                .take(cols * rows)
+                .copied()
+                .collect()
+        } else if self.panel {
+            (self.start..self.start + ((self.w + TILE - 1) / TILE) as usize).collect()
+        } else {
+            Vec::new()
         }
     }
     fn plan(&mut self) {
-        self.lib.plan(self.idx, self.direction, self.visible())
+        let visible = self.visible();
+        self.lib.plan(self.idx, self.direction, visible)
     }
     fn save_view_settings(&self) {
         settings::update(|s| {
@@ -1876,6 +2411,8 @@ impl View {
         self.release_pair();
         self.pair = true;
         self.panel = false;
+        self.browser = false;
+        self.browser_close_edit();
         self.close_pressed = false;
         self.sync_blender_tooltip();
     }
@@ -2714,6 +3251,9 @@ impl View {
         SetTimer(self.hwnd, RIG_TIMER, rig_ui::RIG_FRAME_MS, None) != 0
     }
     unsafe fn reset_rig_work(&mut self) {
+        let _ = KillTimer(self.hwnd, GIF_TIMER);
+        self.gif_job = None;
+        self.gif_status.clear();
         if let Some(token) = self.rig_token.take() {
             token.store(true, Ordering::Relaxed);
         }
@@ -2735,6 +3275,8 @@ impl View {
         self.rig_message = None;
     }
     unsafe fn rig_error(&mut self, message: String) {
+        let _ = KillTimer(self.hwnd, GIF_TIMER);
+        self.gif_job = None;
         self.stop_rig_timer();
         self.rig_state = RigState::Failed { message };
         self.rig_lines = None;
@@ -2770,6 +3312,8 @@ impl View {
         self.reset_rig_work();
         if self.panel {
             self.panel = false;
+            self.browser = false;
+            self.browser_close_edit();
             self.plan();
             self.sync_blender_tooltip();
         }
@@ -2901,6 +3445,7 @@ impl View {
         self.rig_skin_buffers = graphics::SkinUpdateBuffers::default();
         if let Some(skin_scene) = skin.as_mut() {
             skin_scene.fit = fit;
+            skin_scene.variant = self.material_variant;
             renderer
                 .update_skin(skin_scene, &rig, &pose, &frame, &mut self.rig_skin_buffers)
                 .map_err(|e| e.to_string())?;
@@ -3076,6 +3621,257 @@ impl View {
         }
         changed
     }
+    fn gif_available(&self) -> bool {
+        matches!(&self.rig_state, RigState::Ready { rig, skin: Some(_), playback, .. }
+            if rig_ui::RigPlayback::duration(rig, playback.clip) > 0.0)
+    }
+    unsafe fn gif_error(&mut self, error: &str) {
+        self.gif_status = self.lang.pick("GIF failed", "Ошибка GIF").into();
+        let title = HSTRING::from(self.lang.pick("GIF export", "Экспорт GIF"));
+        let message = HSTRING::from(error);
+        MessageBoxW(self.hwnd, &message, &title, MB_OK | MB_ICONERROR);
+        repost_modal(self.hwnd);
+    }
+    unsafe fn resume_gif_playback(
+        &mut self,
+        renderer: &Renderer,
+        saved: rig_ui::RigPlayback,
+    ) -> std::result::Result<(), String> {
+        if let RigState::Ready { playback, .. } = &mut self.rig_state {
+            *playback = saved;
+        } else {
+            return Err(self
+                .lang
+                .pick("Animation unloaded", "Анимация выгружена")
+                .into());
+        }
+        if let Err(error) = self.rig_refresh_pose(renderer) {
+            if let RigState::Ready { playback, .. } = &mut self.rig_state {
+                playback.playing = false;
+            }
+            self.rig_last_tick = None;
+            self.stop_rig_timer();
+            return Err(error);
+        }
+        self.rig_last_tick = if saved.playing {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        if saved.playing && !self.start_rig_timer() {
+            if let RigState::Ready { playback, .. } = &mut self.rig_state {
+                playback.playing = false;
+            }
+            return Err(self
+                .lang
+                .pick(
+                    "Could not resume animation timer",
+                    "Не удалось возобновить анимацию",
+                )
+                .into());
+        }
+        if self.trace {
+            if let RigState::Ready { playback, .. } = &self.rig_state {
+                eprintln!(
+                    "gif restored {} {:.9} {}",
+                    playback.clip, playback.time, playback.playing
+                );
+            }
+        }
+        Ok(())
+    }
+    unsafe fn start_gif(&mut self, renderer: &Renderer) -> bool {
+        if self.gif_job.is_some() || !self.gif_available() {
+            return false;
+        }
+        let Some(model_path) = self.lib.files.get(self.idx) else {
+            return false;
+        };
+        let RigState::Ready { rig, playback, .. } = &self.rig_state else {
+            return false;
+        };
+        let saved = *playback;
+        let duration = rig_ui::RigPlayback::duration(rig, saved.clip);
+        let Some(plan) =
+            gif_export::Plan::new(duration, (self.w.max(0) as u32, self.h.max(0) as u32))
+        else {
+            self.gif_error(self.lang.pick(
+                "Invalid or too long animation (maximum 10 minutes)",
+                "Некорректная или слишком длинная анимация (максимум 10 минут)",
+            ));
+            return true;
+        };
+        let filename = gif_export::default_name(model_path, &rig.clips[saved.clip].name);
+        let filter = self.lang.pick(
+            "Animated GIF (*.gif)\0*.gif\0\0",
+            "Анимированный GIF (*.gif)\0*.gif\0\0",
+        );
+        let filter = HSTRING::from(filter);
+        let camera = if self.gif_base_camera {
+            Camera::default()
+        } else {
+            self.cam
+        };
+        if self.trace {
+            eprintln!(
+                "gif saved {} {:.9} {}",
+                saved.clip, saved.time, saved.playing
+            );
+        }
+        self.stop_rig_timer();
+        let Some(destination) = choose_file(
+            self.hwnd,
+            PCWSTR(filter.as_ptr()),
+            true,
+            w!("gif"),
+            &filename,
+            true,
+        ) else {
+            if let Err(error) = self.resume_gif_playback(renderer, saved) {
+                self.gif_error(&error);
+            }
+            return true;
+        };
+        let replace = destination.exists();
+        let filename = name(&destination);
+        let setup = (|| -> std::result::Result<GifJob, String> {
+            let target = renderer
+                .snapshot_target(plan.size)
+                .map_err(|e| e.to_string())?;
+            let writer = gif_export::Writer::new(destination, plan.size, replace)?;
+            Ok(GifJob {
+                writer,
+                target,
+                plan,
+                index: 0,
+                saved_playback: saved,
+                camera,
+                textured: self.textures,
+                edges: self.edges,
+                filename,
+                variant: self.material_variant,
+            })
+        })();
+        match setup {
+            Ok(job) => {
+                if SetTimer(self.hwnd, GIF_TIMER, rig_ui::RIG_FRAME_MS, None) == 0 {
+                    drop(job);
+                    let _ = self.resume_gif_playback(renderer, saved);
+                    self.gif_error(self.lang.pick(
+                        "Could not start export timer",
+                        "Не удалось запустить таймер экспорта",
+                    ));
+                } else {
+                    if let RigState::Ready { playback, .. } = &mut self.rig_state {
+                        playback.playing = false;
+                    }
+                    self.gif_status = self.lang.pick("Esc to cancel", "Esc — отмена").into();
+                    self.gif_job = Some(job);
+                }
+            }
+            Err(error) => {
+                let restored = self.resume_gif_playback(renderer, saved);
+                self.gif_error(
+                    &restored
+                        .err()
+                        .map_or(error.clone(), |e| format!("{error}\n{e}")),
+                );
+            }
+        }
+        true
+    }
+    unsafe fn stop_gif(
+        &mut self,
+        renderer: &Renderer,
+        cancel: bool,
+        error: Option<String>,
+    ) -> bool {
+        let _ = KillTimer(self.hwnd, GIF_TIMER);
+        let Some(job) = self.gif_job.take() else {
+            return false;
+        };
+        let restored = self.resume_gif_playback(renderer, job.saved_playback);
+        if let Some(error) = error.or_else(|| restored.err()) {
+            drop(job);
+            self.gif_error(&error);
+        } else if cancel {
+            drop(job);
+            self.gif_status = self.lang.pick("Cancelled", "Отменено").into();
+        } else {
+            let filename = job.filename.clone();
+            match job.writer.finish() {
+                Ok(()) => {
+                    self.gif_status = tr_owned(
+                        format!("Saved: {filename}"),
+                        format!("Сохранено: {filename}"),
+                    )
+                }
+                Err(error) => self.gif_error(&error),
+            }
+        }
+        true
+    }
+    unsafe fn gif_tick(&mut self, renderer: &Renderer) -> bool {
+        let Some(mut job) = self.gif_job.take() else {
+            let _ = KillTimer(self.hwnd, GIF_TIMER);
+            return false;
+        };
+        let (time, delay) = job.plan.sample(job.index);
+        let result = (|| -> std::result::Result<(), String> {
+            let RigState::Ready { playback, .. } = &mut self.rig_state else {
+                return Err(self
+                    .lang
+                    .pick("Animation unloaded", "Анимация выгружена")
+                    .into());
+            };
+            playback.clip = job.saved_playback.clip;
+            playback.time = time;
+            self.rig_refresh_pose(renderer)?;
+            let scene = self
+                .lib
+                .get(self.idx)
+                .and_then(|loaded| loaded.as_ref().ok())
+                .ok_or_else(|| {
+                    self.lang
+                        .pick("Model unloaded", "Модель выгружена")
+                        .to_owned()
+                })?;
+            let RigState::Ready {
+                skin: Some(skin), ..
+            } = &self.rig_state
+            else {
+                return Err(self
+                    .lang
+                    .pick(
+                        "Animated mesh unavailable",
+                        "Анимированная сетка недоступна",
+                    )
+                    .into());
+            };
+            let mut pixels = renderer
+                .snapshot_frame(
+                    &job.target,
+                    scene,
+                    Some(skin),
+                    job.variant,
+                    job.camera,
+                    job.textured,
+                    job.edges,
+                )
+                .map_err(|e| e.to_string())?;
+            job.writer.write(&mut pixels, delay)?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            job.index += 1;
+        }
+        let complete = job.index == job.plan.frames;
+        self.gif_job = Some(job);
+        if complete || result.is_err() {
+            return self.stop_gif(renderer, false, result.err());
+        }
+        true
+    }
     fn rig_layout(&self) -> Option<rig_ui::RigLayout> {
         if self.pair || self.panel || !self.rig_mode {
             return None;
@@ -3102,6 +3898,13 @@ impl View {
             rig_ui::RigHit::PrevClip => Some(self.rig_set_clip(renderer, -1)),
             rig_ui::RigHit::NextClip => Some(self.rig_set_clip(renderer, 1)),
             rig_ui::RigHit::PlayPause => Some(self.rig_toggle_play(renderer)),
+            rig_ui::RigHit::ExportGif => Some(self.start_gif(renderer)),
+            rig_ui::RigHit::GifBase => {
+                if self.gif_available() {
+                    self.gif_base_camera = !self.gif_base_camera;
+                }
+                Some(true)
+            }
             rig_ui::RigHit::Timeline => {
                 let has_duration = match &self.rig_state {
                     RigState::Ready { rig, playback, .. } => {
@@ -3153,6 +3956,214 @@ impl View {
             return true;
         }
         false
+    }
+    fn variant_scene(&self) -> Option<&Scene> {
+        if self.panel || self.pair {
+            return None;
+        }
+        self.lib
+            .get(self.idx)?
+            .as_ref()
+            .ok()
+            .filter(|scene| !scene.variant_ids.is_empty())
+    }
+    fn variant_layout(&self) -> Option<(RECT, usize)> {
+        let scene = self.variant_scene()?;
+        let width = (self.w - 20).clamp(0, 280);
+        if width == 0 {
+            return None;
+        }
+        let y = if self.w < 650 {
+            self.rig_layout().map_or(42, |rig| {
+                let below = rig.panel.bottom() + 4;
+                if below + 80 < self.h - 102 {
+                    below
+                } else {
+                    42
+                }
+            })
+        } else {
+            42
+        };
+        let button = rect(self.w - width - 10, y, width, 28);
+        let rows = (scene.variant_ids.len() + 1)
+            .min(10)
+            .min(((self.h - button.bottom - 32) / 24).max(0) as usize);
+        (rows > 0).then_some((button, rows))
+    }
+    fn variant_zone(&self, x: i32, y: i32) -> bool {
+        self.variant_layout().is_some_and(|(button, rows)| {
+            in_rect(button, x, y)
+                || self.variant_open
+                    && in_rect(
+                        rect(
+                            button.left,
+                            button.bottom,
+                            button.right - button.left,
+                            rows as i32 * 24,
+                        ),
+                        x,
+                        y,
+                    )
+        })
+    }
+    unsafe fn paint_variant(&self, dc: HDC) {
+        let Some((button, rows)) = self.variant_layout() else {
+            return;
+        };
+        let Some(scene) = self.variant_scene() else {
+            return;
+        };
+        let label = self
+            .material_variant
+            .and_then(|id| scene.meta.material_variants.get(id).map(String::as_str))
+            .unwrap_or(self.lang.pick("Original", "Оригинал"));
+        fill(dc, button, 0x303030);
+        let mut title = Utf16Text::<192>::new();
+        let _ = write!(
+            &mut title,
+            "{}: {label}",
+            self.lang.pick("Material", "Материал")
+        );
+        text_units(
+            dc,
+            rect(
+                button.left + 6,
+                button.top,
+                button.right - button.left - 30,
+                28,
+            ),
+            &mut title.units[..title.len],
+            false,
+            true,
+        );
+        text_cached(
+            dc,
+            rect(button.right - 24, button.top, 24, 28),
+            if self.variant_open { "▲" } else { "▼" },
+            true,
+            true,
+        );
+        if !self.variant_open {
+            return;
+        }
+        let count = scene.variant_ids.len() + 1;
+        let scroll = self.variant_scroll.min(count.saturating_sub(rows));
+        for row in 0..rows {
+            let i = scroll + row;
+            let id = if i == 0 {
+                None
+            } else {
+                Some(scene.variant_ids[i - 1])
+            };
+            let label = id
+                .and_then(|id| scene.meta.material_variants.get(id).map(String::as_str))
+                .unwrap_or(self.lang.pick("Original", "Оригинал"));
+            let r = rect(
+                button.left,
+                button.bottom + row as i32 * 24,
+                button.right - button.left,
+                24,
+            );
+            let selected = id == self.material_variant;
+            fill(dc, r, if selected { 0x484848 } else { 0x202020 });
+            text_cached(
+                dc,
+                rect(r.left + 4, r.top, 19, 24),
+                if selected { "✓" } else { "" },
+                true,
+                true,
+            );
+            text_cached(
+                dc,
+                rect(r.left + 24, r.top, r.right - r.left - 30, 24),
+                label,
+                false,
+                true,
+            );
+        }
+    }
+    unsafe fn select_variant(&mut self, renderer: &Renderer, id: Option<usize>) {
+        let previous = self.material_variant;
+        if previous == id {
+            return;
+        }
+        self.material_variant = id;
+        if let RigState::Ready {
+            skin: Some(skin), ..
+        } = &mut self.rig_state
+        {
+            skin.variant = id;
+            if let Err(error) = self.rig_refresh_pose(renderer) {
+                self.material_variant = previous;
+                if let RigState::Ready {
+                    skin: Some(skin), ..
+                } = &mut self.rig_state
+                {
+                    skin.variant = previous;
+                }
+                if self.rig_refresh_pose(renderer).is_err() {
+                    self.rig_error(error);
+                }
+            }
+        }
+        if self.trace {
+            if let RigState::Ready { playback, .. } = &self.rig_state {
+                eprintln!(
+                    "variant selected {:?} {} {:.9} {}",
+                    self.material_variant, playback.clip, playback.time, playback.playing
+                );
+            } else {
+                eprintln!("variant selected {:?} static", self.material_variant);
+            }
+        }
+    }
+    unsafe fn variant_mouse_down(&mut self, renderer: &Renderer, x: i32, y: i32) -> bool {
+        let Some((button, rows)) = self.variant_layout() else {
+            self.variant_open = false;
+            return false;
+        };
+        if in_rect(button, x, y) {
+            self.variant_open = !self.variant_open;
+            if self.variant_open {
+                let Some(scene) = self.variant_scene() else {
+                    return true;
+                };
+                let index = self
+                    .material_variant
+                    .and_then(|id| scene.variant_ids.iter().position(|&v| v == id))
+                    .map_or(0, |i| i + 1);
+                self.variant_scroll = index.saturating_sub(rows - 1);
+            }
+            return true;
+        }
+        if !self.variant_open {
+            return false;
+        }
+        self.variant_open = false;
+        if in_rect(
+            rect(
+                button.left,
+                button.bottom,
+                button.right - button.left,
+                rows as i32 * 24,
+            ),
+            x,
+            y,
+        ) {
+            if let Some(scene) = self.variant_scene() {
+                let count = scene.variant_ids.len() + 1;
+                let index = self.variant_scroll.min(count.saturating_sub(rows))
+                    + (y - button.bottom) as usize / 24;
+                let selected = if index == 0 {
+                    None
+                } else {
+                    scene.variant_ids.get(index - 1).copied()
+                };
+                self.select_variant(renderer, selected);
+            }
+        }
+        true
     }
     unsafe fn paint_rig(&self, dc: HDC) {
         let Some(layout) = self.rig_layout() else {
@@ -3267,6 +4278,36 @@ impl View {
                         0xffffff,
                     );
                 }
+                let gif_enabled = self.gif_available();
+                if layout.gif.height > 0 {
+                    fill(
+                        dc,
+                        srect(layout.gif),
+                        if gif_enabled { 0x383838 } else { 0x181818 },
+                    );
+                    if let Some(job) = &self.gif_job {
+                        let label = format!("{}/{} ×", job.index, job.plan.frames);
+                        text_cached(dc, srect(layout.gif), &label, true, true);
+                    } else {
+                        text_cached(
+                            dc,
+                            srect(layout.gif),
+                            self.lang.pick("Export GIF", "Экспорт GIF"),
+                            true,
+                            gif_enabled,
+                        );
+                    }
+                    fill(dc, srect(layout.gif_base), 0x202020);
+                    let label = if self.gif_base_camera {
+                        self.lang.pick("[x] Base view", "[x] Базовый ракурс")
+                    } else {
+                        self.lang.pick("[ ] Base view", "[ ] Базовый ракурс")
+                    };
+                    text_cached(dc, srect(layout.gif_base), label, true, gif_enabled);
+                    if layout.gif_status.width > 0 {
+                        text_cached(dc, srect(layout.gif_status), &self.gif_status, false, true);
+                    }
+                }
             }
             RigState::Off => {}
         }
@@ -3277,6 +4318,13 @@ impl View {
         } else {
             path.parent().unwrap_or(&path).to_owned()
         };
+        let changed = self.dir != dir;
+        self.browser_state.record_folder(&self.dir, &dir);
+        if changed {
+            self.browser_state.search.clear();
+            self.browser_state.format = 0;
+        }
+        self.browser_status.clear();
         let (files, dirs) = list(&dir);
         let selected = path.to_string_lossy().to_lowercase();
         let idx = files
@@ -3288,7 +4336,19 @@ impl View {
         self.dir = dir;
         self.dir_start = 0;
         self.start = 0;
-        self.select(idx, 1);
+        if self.browser {
+            self.browser_state.refresh_meta(&self.lib.files);
+            self.browser_state.rebuild(&self.lib.files);
+            self.browser_state.refresh_places(&self.dir, &self.dirs);
+            let selected = if self.browser_state.entries.contains(&idx) {
+                idx
+            } else {
+                self.browser_state.entries.first().copied().unwrap_or(idx)
+            };
+            self.select(selected, 1);
+        } else {
+            self.select(idx, 1);
+        }
     }
     unsafe fn select(&mut self, idx: usize, dir: isize) {
         if self.rig_mode || self.rig_token.is_some() || !matches!(&self.rig_state, RigState::Off) {
@@ -3299,13 +4359,20 @@ impl View {
         self.pending = Some((Instant::now(), self.lib.get(idx).is_some()));
         self.idx = idx;
         self.direction = dir;
-        self.cam = Camera::default();
-        let cols = (self.w / TILE).max(1) as usize;
-        let max_start = self.lib.files.len().saturating_sub(cols);
-        if idx < self.start || idx >= self.start + cols {
-            self.start = idx.saturating_sub(cols / 2).min(max_start);
+        self.cam = selection_camera(self.cam);
+        self.material_variant = None;
+        self.variant_open = false;
+        self.variant_scroll = 0;
+        if self.browser {
+            self.browser_keep_selected();
         } else {
-            self.start = self.start.min(max_start);
+            let cols = (self.w / TILE).max(1) as usize;
+            let max_start = self.lib.files.len().saturating_sub(cols);
+            if idx < self.start || idx >= self.start + cols {
+                self.start = idx.saturating_sub(cols / 2).min(max_start);
+            } else {
+                self.start = self.start.min(max_start);
+            }
         }
         self.plan();
         let title = if let Some(p) = self.lib.files.get(idx) {
@@ -3324,12 +4391,29 @@ impl View {
         }
     }
     unsafe fn step(&mut self, dir: isize) {
+        if self.browser {
+            let entries = &self.browser_state.entries;
+            if entries.is_empty() {
+                return;
+            }
+            let pos = entries.iter().position(|&i| i == self.idx).unwrap_or(0);
+            let i = entries[(pos as isize + dir).rem_euclid(entries.len() as isize) as usize];
+            if i != self.idx {
+                self.select(i, dir.signum());
+            }
+            return;
+        }
         if !self.lib.files.is_empty() {
             let i = (self.idx as isize + dir).rem_euclid(self.lib.files.len() as isize);
-            self.select(i as usize, dir.signum())
+            if i as usize != self.idx {
+                self.select(i as usize, dir.signum());
+            }
         }
     }
     unsafe fn delete_current(&mut self) {
+        if !self.browser_has_selection() {
+            return;
+        }
         let Some(path) = self.lib.files.get(self.idx).cloned() else {
             return;
         };
@@ -3356,8 +4440,15 @@ impl View {
             }
         };
         self.lib.remove(self.idx);
+        if self.browser {
+            self.browser_state.refresh_meta(&self.lib.files);
+            self.browser_state.rebuild(&self.lib.files);
+        }
         let next = self.idx.min(self.lib.files.len().saturating_sub(1));
         self.select(next, 1);
+        if self.browser {
+            self.browser_rebuild();
+        }
         let now_ms = self.now_ms();
         self.notice = Some(Notice {
             message: self.lang.deleted_to_recycle_bin(&file),
@@ -3391,6 +4482,9 @@ impl View {
         }
     }
     unsafe fn begin_rename(&mut self) {
+        if !self.browser_has_selection() {
+            return;
+        }
         if self.pair {
             return;
         }
@@ -3413,6 +4507,10 @@ impl View {
                 self.cancel_rig_mode();
             }
             self.lib.set_path(self.idx, new_path.clone());
+            if self.browser {
+                self.browser_state.refresh_meta(&self.lib.files);
+                self.browser_rebuild();
+            }
             let title = format!("{}  —  StoneMesh Viewer", name(&new_path));
             let _ = SetWindowTextW(self.hwnd, &HSTRING::from(title));
             self.plan();
@@ -3438,6 +4536,9 @@ impl View {
         }
     }
     unsafe fn show_properties(&mut self) {
+        if !self.browser_has_selection() {
+            return;
+        }
         let Some(path) = self.lib.files.get(self.idx).cloned() else {
             return;
         };
@@ -3457,6 +4558,9 @@ impl View {
         repost_modal(self.hwnd);
     }
     unsafe fn copy_current(&mut self, cut: bool) {
+        if !self.browser_has_selection() {
+            return;
+        }
         let Some(path) = self.lib.files.get(self.idx).cloned() else {
             return;
         };
@@ -3539,7 +4643,7 @@ impl View {
     }
     unsafe fn sync_blender_tooltip(&mut self) {
         if let Some(tip) = &mut self.blender_tip {
-            tip.set_visible(self.panel && !self.pair && blender_visible(self.w));
+            tip.set_visible(self.panel && !self.browser && !self.pair && blender_visible(self.w));
         }
     }
     unsafe fn refresh_blender_tooltip_text(&mut self) {
@@ -3571,11 +4675,568 @@ impl View {
         MessageBoxW(self.hwnd, &message, &title, MB_OK | icon);
         repost_modal(self.hwnd);
     }
+    unsafe fn browser_context(&mut self, x: i32, y: i32) {
+        self.browser_close_edit();
+        let file = self.browser_hit(x, y);
+        if let Some(i) = file {
+            if i != self.idx {
+                self.select(i, 1);
+            }
+        }
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let l = self.lang;
+        let items=[
+            (1,l.pick("Copy","\u{041a}\u{043e}\u{043f}\u{0438}\u{0440}\u{043e}\u{0432}\u{0430}\u{0442}\u{044c}"),file.is_some()),
+            (2,l.pick("Cut","\u{0412}\u{044b}\u{0440}\u{0435}\u{0437}\u{0430}\u{0442}\u{044c}"),file.is_some()),
+            (3,l.pick("Paste","\u{0412}\u{0441}\u{0442}\u{0430}\u{0432}\u{0438}\u{0442}\u{044c}"),true),
+            (4,l.pick("Rename","\u{041f}\u{0435}\u{0440}\u{0435}\u{0438}\u{043c}\u{0435}\u{043d}\u{043e}\u{0432}\u{0430}\u{0442}\u{044c}"),file.is_some()),
+            (5,l.pick("Move to Recycle Bin","\u{0412} \u{043a}\u{043e}\u{0440}\u{0437}\u{0438}\u{043d}\u{0443}"),file.is_some()),
+            (6,l.pick("Properties","\u{0421}\u{0432}\u{043e}\u{0439}\u{0441}\u{0442}\u{0432}\u{0430}"),file.is_some()),
+            (7,l.pick("New folder","\u{041d}\u{043e}\u{0432}\u{0430}\u{044f} \u{043f}\u{0430}\u{043f}\u{043a}\u{0430}"),true),
+            (8,l.pick("Refresh","\u{041e}\u{0431}\u{043d}\u{043e}\u{0432}\u{0438}\u{0442}\u{044c}"),true),
+        ];
+        for (id, label, enabled) in items {
+            let _ = AppendMenuW(
+                menu,
+                if enabled {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                },
+                id,
+                &HSTRING::from(label),
+            );
+        }
+        let mut pt = POINT { x, y };
+        let _ = ClientToScreen(self.hwnd, &mut pt);
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            0,
+            self.hwnd,
+            None,
+        )
+        .0;
+        let _ = DestroyMenu(menu);
+        repost_modal(self.hwnd);
+        match id {
+            1 if file.is_some() => self.copy_current(false),
+            2 if file.is_some() => self.copy_current(true),
+            3 => self.paste_clipboard(),
+            4 if file.is_some() => self.begin_rename(),
+            5 if file.is_some() => self.delete_current(),
+            6 if file.is_some() => self.show_properties(),
+            7 => self.browser_begin_edit(BrowserEdit::NewFolder),
+            8 => self.refresh(),
+            _ => {}
+        }
+    }
+    unsafe fn browser_click(&mut self, x: i32, y: i32) {
+        self.browser_close_edit();
+        self.browser_status.clear();
+        if in_rect(self.browser_layout().close(), x, y) {
+            self.close_pressed = true;
+            SetCapture(self.hwnd);
+            return;
+        }
+        if in_rect(self.browser_layout().gear(), x, y) {
+            let _ = settings_ui::open(self.hwnd, true);
+            return;
+        }
+        for i in 0..7 {
+            if in_rect(self.browser_button(i), x, y) {
+                match i {
+                    0 => self.browser_history(true),
+                    1 => self.browser_history(false),
+                    2 => {
+                        if let Some(p) = self.dir.parent() {
+                            self.folder(p.to_owned());
+                        }
+                    }
+                    3 => self.refresh(),
+                    4 => self.browser_begin_edit(BrowserEdit::NewFolder),
+                    5 => {
+                        if let Some(p) = pick(self.hwnd) {
+                            self.folder(p);
+                        }
+                    }
+                    6 => self.toggle_browser(),
+                    _ => {}
+                }
+                return;
+            }
+        }
+        if in_rect(self.browser_address_rect(), x, y) {
+            self.browser_begin_edit(BrowserEdit::Address);
+            return;
+        }
+        if in_rect(self.browser_search_rect(), x, y) {
+            self.browser_begin_edit(BrowserEdit::Search);
+            return;
+        }
+        for i in 0..4 {
+            if in_rect(self.browser_filter_button(i), x, y) {
+                match i {
+                    0 => {
+                        self.browser_state.format = (self.browser_state.format + 1) % FORMATS.len()
+                    }
+                    1 => self.browser_state.sort = self.browser_state.sort.next(),
+                    2 => self.browser_state.descending = !self.browser_state.descending,
+                    3 => self.browser_state.list = !self.browser_state.list,
+                    _ => {}
+                }
+                self.browser_rebuild();
+                return;
+            }
+        }
+        if x < self.browser_left() && (self.browser_top()..self.browser_preview_top()).contains(&y)
+        {
+            let row = ((y - self.browser_top()) / self.browser_layout().sidebar_row()) as usize;
+            if let Some((p, _, _)) = self
+                .browser_state
+                .places
+                .get(self.browser_state.sidebar_scroll + row)
+            {
+                let p = p.clone();
+                if p != self.dir {
+                    if p.is_dir() {
+                        self.folder(p);
+                    } else {
+                        self.browser_status = self.lang.pick("Folder unavailable", "\u{041f}\u{0430}\u{043f}\u{043a}\u{0430} \u{043d}\u{0435}\u{0434}\u{043e}\u{0441}\u{0442}\u{0443}\u{043f}\u{043d}\u{0430}").into();
+                    }
+                }
+            }
+        } else if let Some(i) = self.browser_hit(x, y) {
+            if i != self.idx {
+                self.select(i, if i < self.idx { -1 } else { 1 });
+            }
+        }
+    }
+    unsafe fn browser_thumb(&self, dc: HDC, i: usize, x: i32, y: i32, side: i32) {
+        if side < 1 {
+            return;
+        }
+        if let Some(v) = self.lib.thumbs.get(&i).filter(|v| !v.is_empty()) {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as _,
+                    biWidth: SIDE as i32,
+                    biHeight: -(SIDE as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            StretchDIBits(
+                dc,
+                x,
+                y,
+                side,
+                side,
+                0,
+                0,
+                SIDE as i32,
+                SIDE as i32,
+                Some(v.as_ptr().cast()),
+                &bmi,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        } else {
+            text(
+                dc,
+                rect(x, y, side, side),
+                if self.lib.thumbs.contains_key(&i) {
+                    "?"
+                } else {
+                    "..."
+                },
+                true,
+                false,
+            );
+        }
+    }
+    unsafe fn paint_browser(&self, dc: HDC) {
+        let (w, h) = (self.w, self.h);
+        let layout = self.browser_layout();
+        let px = |n| layout.px(n);
+        let left = layout.left();
+        let top = layout.top();
+        let status_h = layout.status();
+        let sidebar_row = layout.sidebar_row();
+        fill(dc, rect(0, 0, w, h), 0x181818);
+        fill(dc, rect(0, 0, w, top), 0x242424);
+        fill(
+            dc,
+            rect(0, top, left, (h - top - status_h).max(0)),
+            0x202020,
+        );
+        fill(
+            dc,
+            rect(left - 1, top, 1, (h - top - status_h).max(0)),
+            0x555555,
+        );
+        let (mx, my) = self.hover;
+        let button = |r: RECT, label: &str, enabled: bool| {
+            fill(
+                dc,
+                r,
+                if enabled && in_rect(r, mx, my) {
+                    0x505050
+                } else {
+                    0x303030
+                },
+            );
+            text(dc, r, label, true, enabled);
+        };
+        let buttons = [
+            "<",
+            ">",
+            self.lang.up(),
+            self.lang.pick("Refresh", "\u{041e}\u{0431}\u{043d}."),
+            self.lang
+                .pick("+ Folder", "+ \u{041f}\u{0430}\u{043f}\u{043a}\u{0430}"),
+            self.lang.open(),
+            self.lang.pick("View", "\u{0412}\u{0438}\u{0434}"),
+        ];
+        for (i, label) in buttons.iter().enumerate() {
+            let enabled = match i {
+                0 => !self.browser_state.back.is_empty(),
+                1 => !self.browser_state.forward.is_empty(),
+                2 => self.dir.parent().is_some(),
+                _ => true,
+            };
+            button(self.browser_button(i as i32), label, enabled);
+        }
+        draw_gear_at(
+            dc,
+            layout.gear(),
+            in_rect(layout.gear(), mx, my),
+            layout.dpi as f32 / 120.,
+        );
+        draw_close_at(
+            dc,
+            layout.close(),
+            in_rect(layout.close(), mx, my),
+            px(6),
+            px(2).max(1),
+        );
+        for (r, value, enabled) in [
+            (
+                self.browser_address_rect(),
+                self.dir.to_string_lossy().into_owned(),
+                true,
+            ),
+            (
+                self.browser_search_rect(),
+                if self.browser_state.search.is_empty() {
+                    self.lang.pick("Search file names...","\u{041f}\u{043e}\u{0438}\u{0441}\u{043a} \u{0444}\u{0430}\u{0439}\u{043b}\u{043e}\u{0432}...").into()
+                } else {
+                    self.browser_state.search.clone()
+                },
+                !self.browser_state.search.is_empty(),
+            ),
+        ] {
+            fill(dc, r, 0x101010);
+            fill(
+                dc,
+                rect(r.left, r.bottom - 1, r.right - r.left, 1),
+                0x666666,
+            );
+            text(
+                dc,
+                rect(
+                    r.left + px(6),
+                    r.top,
+                    (r.right - r.left - px(12)).max(0),
+                    r.bottom - r.top,
+                ),
+                &value,
+                false,
+                enabled,
+            );
+        }
+        let format = FORMATS[self.browser_state.format].to_uppercase();
+        let kind = if format.is_empty() {
+            self.lang
+                .pick("All 3D files", "\u{0412}\u{0441}\u{0435} 3D")
+                .to_owned()
+        } else {
+            format
+        };
+        let sort = match self.browser_state.sort {
+            Sort::Name => self.lang.pick("Name", "\u{0418}\u{043c}\u{044f}"),
+            Sort::Type => self.lang.pick("Type", "\u{0422}\u{0438}\u{043f}"),
+            Sort::Size => self
+                .lang
+                .pick("Size", "\u{0420}\u{0430}\u{0437}\u{043c}\u{0435}\u{0440}"),
+            Sort::Date => self.lang.pick("Date", "\u{0414}\u{0430}\u{0442}\u{0430}"),
+        };
+        let filters = [
+            format!("{kind}  >"),
+            format!(
+                "{}: {sort}  >",
+                self.lang.pick("Sort", "\u{0421}\u{043e}\u{0440}\u{0442}.")
+            ),
+            if self.browser_state.descending {
+                "Z - A / 9 - 0".into()
+            } else {
+                "A - Z / 0 - 9".into()
+            },
+            if self.browser_state.list {
+                self.lang
+                    .pick(
+                        "List  >",
+                        "\u{0421}\u{043f}\u{0438}\u{0441}\u{043e}\u{043a}  >",
+                    )
+                    .into()
+            } else {
+                self.lang
+                    .pick("Grid  >", "\u{0421}\u{0435}\u{0442}\u{043a}\u{0430}  >")
+                    .into()
+            },
+        ];
+        for (i, label) in filters.iter().enumerate() {
+            button(self.browser_filter_button(i as i32), label, true);
+        }
+        for (row, (p, label, depth)) in self
+            .browser_state
+            .places
+            .iter()
+            .skip(self.browser_state.sidebar_scroll)
+            .take(self.browser_sidebar_rows())
+            .enumerate()
+        {
+            let y = top + row as i32 * sidebar_row;
+            let selected = p == &self.dir;
+            let r = rect(px(2), y, (left - px(4)).max(0), sidebar_row);
+            if selected || in_rect(r, mx, my) {
+                fill(dc, r, if selected { 0x465747 } else { 0x383838 });
+            }
+            let x = (px(6) + *depth as i32 * px(10)).min(left / 2);
+            text(
+                dc,
+                rect(x, y, (left - x - px(4)).max(0), sidebar_row),
+                &format!("{} {}", if selected { "v" } else { ">" }, label),
+                false,
+                true,
+            );
+        }
+        let sidebar_count = self.browser_state.places.len();
+        let sidebar_rows = self.browser_sidebar_rows();
+        if sidebar_rows > 0 && sidebar_count > sidebar_rows {
+            let track = sidebar_rows as i32 * sidebar_row;
+            let len = (track as usize * sidebar_rows / sidebar_count).max(px(12) as usize) as i32;
+            let offset = (track - len) as usize * self.browser_state.sidebar_scroll
+                / (sidebar_count - sidebar_rows);
+            fill(
+                dc,
+                rect(left - px(3), top + offset as i32, px(2).max(1), len),
+                0x777777,
+            );
+        }
+        let preview_y = self.browser_preview_top();
+        if preview_y < h - status_h {
+            fill(
+                dc,
+                rect(0, preview_y, left, (h - status_h - preview_y).max(0)),
+                0x151515,
+            );
+            fill(dc, rect(0, preview_y, left, 1), 0x555555);
+            if self.browser_has_selection() {
+                if let Some(path) = self.lib.files.get(self.idx) {
+                    let side = (left - px(12))
+                        .min((h - status_h - preview_y - px(64)).max(0))
+                        .min(px(176));
+                    self.browser_thumb(dc, self.idx, (left - side) / 2, preview_y + px(4), side);
+                    let y = preview_y + side + px(6);
+                    text(
+                        dc,
+                        rect(px(6), y, (left - px(12)).max(0), px(19)),
+                        &name(path),
+                        false,
+                        true,
+                    );
+                    let size = self.browser_state.meta.get(self.idx).map_or(0, |m| m.0);
+                    text(
+                        dc,
+                        rect(px(6), y + px(19), (left - px(12)).max(0), px(18)),
+                        &format!(
+                            "{}  |  {:.1} KB",
+                            extension(path).to_uppercase(),
+                            size as f64 / 1024.
+                        ),
+                        false,
+                        false,
+                    );
+                    if let Some(Ok(s)) = self.lib.get(self.idx) {
+                        text(
+                            dc,
+                            rect(px(6), y + px(37), (left - px(12)).max(0), px(18)),
+                            &format!(
+                                "{}: {}",
+                                self.lang.pick(
+                                    "Triangles",
+                                    "\u{0422}\u{0440}\u{0435}\u{0443}\u{0433}. "
+                                ),
+                                s.triangles
+                            ),
+                            false,
+                            true,
+                        );
+                    }
+                }
+            }
+        }
+        let (cols, _) = self.browser_dims();
+        for (offset, i) in self.visible().into_iter().enumerate() {
+            let path = &self.lib.files[i];
+            let selected = i == self.idx;
+            let x = left + (offset % cols) as i32 * layout.tile();
+            let y = top + (offset / cols) as i32 * layout.row();
+            let tile_w = if self.browser_state.list {
+                w - left
+            } else {
+                layout.tile()
+            };
+            let row_h = layout.row();
+            let r = rect(
+                x + px(2),
+                y + px(1),
+                (tile_w - px(4)).max(0),
+                (row_h - px(2)).max(0),
+            );
+            let over = in_rect(r, mx, my);
+            fill(
+                dc,
+                r,
+                if selected {
+                    0x537352
+                } else if over {
+                    0x414141
+                } else {
+                    0x303030
+                },
+            );
+            if self.browser_state.list {
+                self.browser_thumb(dc, i, x + px(5), y + px(2), px(20));
+                let wide = tile_w >= px(480);
+                let right = if wide { px(202) } else { px(62) };
+                text(
+                    dc,
+                    rect(x + px(30), y, (tile_w - right - px(30)).max(0), row_h),
+                    &name(path),
+                    false,
+                    true,
+                );
+                text(
+                    dc,
+                    rect(w - right + px(3), y, px(52), row_h),
+                    &extension(path).to_uppercase(),
+                    false,
+                    false,
+                );
+                if wide {
+                    let (size, modified) =
+                        self.browser_state.meta.get(i).copied().unwrap_or_default();
+                    let size = if size >= 1024 * 1024 {
+                        format!("{:.1} MB", size as f64 / 1048576.)
+                    } else {
+                        format!("{:.1} KB", size as f64 / 1024.)
+                    };
+                    text(dc, rect(w - px(140), y, px(74), row_h), &size, false, false);
+                    let age = modified
+                        .and_then(|m| m.elapsed().ok())
+                        .map(|d| d.as_secs() / 86400);
+                    let date = age.map(|days| format!("{days} d")).unwrap_or_default();
+                    text(dc, rect(w - px(62), y, px(57), row_h), &date, false, false);
+                }
+            } else {
+                let inner = rect(
+                    x + px(4),
+                    y + px(3),
+                    (tile_w - px(8)).max(0),
+                    (row_h - px(6)).max(0),
+                );
+                fill(dc, inner, if selected { 0x303b30 } else { 0x101010 });
+                let side = (tile_w - px(10))
+                    .max(1)
+                    .min(px(100))
+                    .min((row_h - px(29)).max(1));
+                self.browser_thumb(dc, i, x + (tile_w - side) / 2, y + px(4), side);
+                text(
+                    dc,
+                    rect(
+                        x + px(6),
+                        y + side + px(6),
+                        (tile_w - px(12)).max(0),
+                        (row_h - side - px(9)).max(0),
+                    ),
+                    &name(path),
+                    true,
+                    true,
+                );
+            }
+        }
+        let (cols, rows) = self.browser_dims();
+        let total = self.browser_state.entries.len().div_ceil(cols);
+        if total > rows {
+            let track = (h - top - status_h).max(0);
+            let len = (track as usize * rows / total)
+                .max(px(12) as usize)
+                .min(track as usize) as i32;
+            let offset = (track - len) as usize * (self.start / cols) / (total - rows);
+            fill(
+                dc,
+                rect(w - px(3), top + offset as i32, px(2).max(1), len),
+                0x777777,
+            );
+        }
+        if self.browser_state.entries.is_empty() {
+            text(dc,rect(left,top,(w-left).max(0),(h-top-status_h).max(0)),self.lang.pick("No matching models","\u{041d}\u{0435}\u{0442} \u{043f}\u{043e}\u{0434}\u{0445}\u{043e}\u{0434}\u{044f}\u{0449}\u{0438}\u{0445} \u{043c}\u{043e}\u{0434}\u{0435}\u{043b}\u{0435}\u{0439}"),true,false);
+        }
+        fill(dc, rect(0, (h - status_h).max(0), w, status_h), 0x292929);
+        let status = if !self.browser_status.is_empty() {
+            self.browser_status.clone()
+        } else {
+            format!(
+                "{} / {}  |  {}  |  Enter / Esc",
+                self.browser_state.entries.len(),
+                self.lib.files.len(),
+                self.dir.display()
+            )
+        };
+        text(
+            dc,
+            rect(px(6), (h - status_h).max(0), (w - px(12)).max(0), status_h),
+            &status,
+            false,
+            true,
+        );
+    }
     unsafe fn paint(&self, dc: HDC) {
-        let old = SelectObject(dc, self.font);
+        let old = SelectObject(
+            dc,
+            if self.browser {
+                self.browser_active_font()
+            } else {
+                self.font
+            },
+        );
         SetBkMode(dc, TRANSPARENT);
         if self.pair {
             self.paint_pair(dc);
+            self.paint_notice(dc);
+            SelectObject(dc, old);
+            return;
+        }
+        if self.browser {
+            self.paint_browser(dc);
             self.paint_notice(dc);
             SelectObject(dc, old);
             return;
@@ -3701,13 +5362,19 @@ impl View {
                     over,
                 );
             }
-            for i in self.visible().take_while(|i| *i < self.lib.files.len()) {
+            for i in self
+                .visible()
+                .into_iter()
+                .take_while(|i| *i < self.lib.files.len())
+            {
                 let x = (i - self.start) as i32 * TILE;
+                let tile_y = TOP;
+                let tile_w = TILE;
                 let selected = i == self.idx;
-                let over = (x..x + TILE).contains(&mx) && my >= TOP;
+                let over = (x..x + tile_w).contains(&mx) && (tile_y..tile_y + 153).contains(&my);
                 fill(
                     dc,
-                    rect(x + 5, TOP, TILE - 7, 153),
+                    rect(x + 5, tile_y, (tile_w - 7).max(0), 153),
                     if selected {
                         0xffffff
                     } else if over {
@@ -3718,10 +5385,11 @@ impl View {
                 );
                 fill(
                     dc,
-                    rect(x + 7, TOP + 2, TILE - 11, 149),
+                    rect(x + 7, tile_y + 2, (tile_w - 11).max(0), 149),
                     if selected { 0x383838 } else { 0x101010 },
                 );
                 let side = SIDE as i32;
+                let dest_side = side.min((tile_w - 12).max(1));
                 if let Some(v) = self.lib.thumbs.get(&i).filter(|v| !v.is_empty()) {
                     let bmi = BITMAPINFO {
                         bmiHeader: BITMAPINFOHEADER {
@@ -3736,10 +5404,10 @@ impl View {
                     };
                     StretchDIBits(
                         dc,
-                        x + (TILE - side) / 2,
-                        TOP + 5,
-                        side,
-                        side,
+                        x + (tile_w - dest_side) / 2,
+                        tile_y + 5,
+                        dest_side,
+                        dest_side,
                         0,
                         0,
                         side,
@@ -3752,7 +5420,7 @@ impl View {
                 } else {
                     text(
                         dc,
-                        rect(x, TOP, TILE, side),
+                        rect(x, tile_y, tile_w, side),
                         if self.lib.thumbs.contains_key(&i) {
                             "×"
                         } else {
@@ -3764,7 +5432,7 @@ impl View {
                 }
                 text(
                     dc,
-                    rect(x + 13, TOP + 116, TILE - 24, 33),
+                    rect(x + 13, tile_y + 116, (tile_w - 24).max(0), 33),
                     &name(&self.lib.files[i]),
                     true,
                     selected || over,
@@ -3790,10 +5458,23 @@ impl View {
                 }
             }
         }
+        self.paint_variant(dc);
         self.paint_notice(dc);
         SelectObject(dc, old);
     }
     unsafe fn event(&mut self, msg: &MSG, renderer: &Renderer) -> bool {
+        if let Some((edit, _)) = self.browser_edit {
+            if msg.hwnd == edit && msg.message == WM_KEYDOWN {
+                if msg.wParam.0 == 13 {
+                    self.browser_commit_edit();
+                    return true;
+                }
+                if msg.wParam.0 == 27 {
+                    self.browser_close_edit();
+                    return true;
+                }
+            }
+        }
         if msg.hwnd != self.hwnd {
             let _ = TranslateMessage(msg);
             DispatchMessageW(msg);
@@ -3804,6 +5485,45 @@ impl View {
             (msg.lParam.0 >> 16) as i16 as i32,
         );
         let key = msg.wParam.0 as u16;
+        if self.gif_job.is_some() {
+            match msg.message {
+                WM_TIMER if msg.wParam.0 == GIF_TIMER => return self.gif_tick(renderer),
+                WM_TIMER if msg.wParam.0 == RIG_TIMER => return false,
+                WM_KEYDOWN | WM_SYSKEYDOWN if key == VK_ESCAPE.0 => {
+                    return self.stop_gif(renderer, true, None)
+                }
+                WM_LBUTTONDOWN
+                    if self
+                        .rig_layout()
+                        .is_some_and(|layout| layout.gif.contains(x, y)) =>
+                {
+                    return self.stop_gif(renderer, true, None);
+                }
+                WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_LBUTTONUP
+                | WM_RBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+                | WM_MOUSEMOVE => return false,
+                _ => {}
+            }
+        } else if msg.message == WM_TIMER && msg.wParam.0 == GIF_TIMER {
+            return false;
+        }
+        if msg.message == WM_KEYDOWN && key == VK_ESCAPE.0 && self.variant_open {
+            self.variant_open = false;
+            return true;
+        }
+        if msg.message == WM_LBUTTONDOWN && self.variant_mouse_down(renderer, x, y) {
+            return true;
+        }
+        if msg.message == WM_MOUSEWHEEL && self.variant_open {
+            if let Some((_, rows)) = self.variant_layout() {
+                let count = self.variant_scene().map_or(0, |s| s.variant_ids.len() + 1);
+                let delta = (msg.wParam.0 >> 16) as i16 as i32 / 120;
+                self.variant_scroll = (self.variant_scroll as i32 - delta)
+                    .clamp(0, count.saturating_sub(rows) as i32)
+                    as usize;
+                return true;
+            }
+        }
         match msg.message {
             settings_ui::RIG_REQUEST if !self.pair => return self.toggle_rig(renderer),
             CHANGED => {
@@ -4124,6 +5844,19 @@ impl View {
                 return redraw;
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
+                if self.browser && GetKeyState(17) < 0 && GetKeyState(18) >= 0 {
+                    match key {
+                        76 => {
+                            self.browser_begin_edit(BrowserEdit::Address);
+                            return true;
+                        }
+                        70 => {
+                            self.browser_begin_edit(BrowserEdit::Search);
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
                 let first = msg.lParam.0 & (1 << 30) == 0;
                 let chord = Key::new(
                     key,
@@ -4133,6 +5866,8 @@ impl View {
                 );
                 let mode = if self.pair {
                     Mode::Pair
+                } else if self.browser {
+                    Mode::Browser
                 } else if self.rig_mode {
                     Mode::Rig
                 } else {
@@ -4151,6 +5886,15 @@ impl View {
                     return false;
                 };
                 match command {
+                    Command::Browser => self.toggle_browser(),
+                    Command::BrowserUp => self.step(-(self.browser_dims().0 as isize)),
+                    Command::BrowserDown => self.step(self.browser_dims().0 as isize),
+                    Command::BrowserParent => {
+                        if let Some(dir) = self.dir.parent() {
+                            self.folder(dir.to_owned());
+                        }
+                    }
+                    Command::Escape if self.browser => self.toggle_browser(),
                     Command::Escape if self.pair => self.exit_pair(),
                     Command::Escape if self.rig_mode => return self.toggle_rig(renderer),
                     Command::Escape => self.request_close(),
@@ -4227,8 +5971,16 @@ impl View {
             WM_TIMER if msg.wParam.0 == RIG_TIMER => return self.rig_timer_tick(renderer),
             WM_LBUTTONDBLCLK if self.notice.is_some() && in_rect(notice_rect(self.w), x, y) => {}
             WM_LBUTTONDBLCLK if self.pair => {}
+            WM_LBUTTONDBLCLK if self.browser => {
+                if let Some(i) = self.browser_hit(x, y) {
+                    if i != self.idx {
+                        self.select(i, 1);
+                    }
+                    self.toggle_browser();
+                }
+            }
             WM_LBUTTONDBLCLK if !self.panel => {
-                if !self.rig_hit_zone(x, y) {
+                if !self.rig_hit_zone(x, y) && !self.variant_zone(x, y) {
                     self.toggle();
                 }
             }
@@ -4246,6 +5998,9 @@ impl View {
                     SetCapture(self.hwnd);
                 }
             }
+            WM_LBUTTONDOWN if self.browser => {
+                self.browser_click(x, y);
+            }
             WM_LBUTTONDOWN if self.panel => {
                 if over_close(self.w, x, y) {
                     self.close_pressed = true;
@@ -4256,10 +6011,10 @@ impl View {
                     let _ = settings_ui::open(self.hwnd, true);
                     return false;
                 }
-                if rig_button_hit(self.w, x, y) {
+                if !self.browser && rig_button_hit(self.w, x, y) {
                     return self.toggle_rig(renderer);
                 }
-                if blender_hit(self.w, x, y) {
+                if !self.browser && blender_hit(self.w, x, y) {
                     if let Some(tip) = &self.blender_tip {
                         tip.pop();
                     }
@@ -4276,15 +6031,23 @@ impl View {
                             self.folder(p)
                         }
                     } else if (208..302).contains(&x) {
-                        self.enter_pair();
+                        if self.browser {
+                            self.toggle_browser();
+                        } else {
+                            self.enter_pair();
+                        }
                     }
                 } else if y < TOP {
                     if let Some(dir) = self.dirs.get(self.dir_start + (x / TILE) as usize) {
                         self.folder(dir.clone())
                     }
                 } else {
-                    let i = self.start + (x / TILE) as usize;
-                    if i < self.lib.files.len() {
+                    let i = if self.browser {
+                        self.browser_hit(x, y)
+                    } else {
+                        Some(self.start + (x / TILE) as usize).filter(|i| *i < self.lib.files.len())
+                    };
+                    if let Some(i) = i.filter(|i| *i != self.idx) {
                         self.select(i, if i < self.idx { -1 } else { 1 })
                     }
                 }
@@ -4300,11 +6063,19 @@ impl View {
                 SetCapture(self.hwnd);
                 return false;
             }
+            WM_RBUTTONUP if self.browser => {
+                self.browser_context(x, y);
+            }
             WM_LBUTTONUP | WM_RBUTTONUP | WM_CANCELMODE | WM_CAPTURECHANGED => {
                 let was_scrub = self.rig_scrubbing;
                 self.rig_scrubbing = false;
-                let close =
-                    self.close_pressed && msg.message == WM_LBUTTONUP && over_close(self.w, x, y);
+                let close = self.close_pressed
+                    && msg.message == WM_LBUTTONUP
+                    && if self.browser {
+                        in_rect(self.browser_layout().close(), x, y)
+                    } else {
+                        over_close(self.w, x, y)
+                    };
                 self.close_pressed = false;
                 self.drag = 0;
                 let _ = ReleaseCapture();
@@ -4352,7 +6123,8 @@ impl View {
                     });
                     return before != after || notice_redraw;
                 } else {
-                    let show = self.close_pressed || y < 7 || (self.panel && y < BOTTOM);
+                    let show =
+                        self.browser || self.close_pressed || y < 7 || (self.panel && y < BOTTOM);
                     if show != self.panel {
                         self.panel = show;
                         self.plan();
@@ -4391,6 +6163,11 @@ impl View {
                     return false;
                 }
             }
+            WM_MOUSELEAVE if self.browser => {
+                self.hover = (-1, -1);
+                let now_ms = self.now_ms();
+                self.sync_notice_hover(None, now_ms);
+            }
             WM_MOUSELEAVE if self.panel => {
                 let now_ms = self.now_ms();
                 let _ = self.sync_notice_hover(None, now_ms);
@@ -4418,7 +6195,25 @@ impl View {
                     }
                     return false;
                 }
-                if self.panel {
+                if self.browser {
+                    if self.hover.0 < self.browser_left() {
+                        self.browser_state.sidebar_scroll =
+                            (self.browser_state.sidebar_scroll as isize - n as isize * 3).clamp(
+                                0,
+                                self.browser_state
+                                    .places
+                                    .len()
+                                    .saturating_sub(self.browser_sidebar_rows())
+                                    as isize,
+                            ) as usize;
+                    } else {
+                        let (cols, _) = self.browser_dims();
+                        self.start = (self.start as isize - n as isize * 2 * cols as isize)
+                            .clamp(0, self.browser_max_start() as isize)
+                            as usize;
+                        self.plan();
+                    }
+                } else if self.panel {
                     let cols = (self.w / TILE).max(1) as usize;
                     let scroll = |v: usize, len: usize| {
                         (v as i32 - n * 2).clamp(0, len.saturating_sub(cols) as i32) as usize
@@ -4426,7 +6221,14 @@ impl View {
                     if self.hover.1 < TOP {
                         self.dir_start = scroll(self.dir_start, self.dirs.len())
                     } else {
-                        self.start = scroll(self.start, self.lib.files.len());
+                        self.start = if self.browser {
+                            let (cols, _) = self.browser_dims();
+                            (self.start as isize - n as isize * 2 * cols as isize)
+                                .clamp(0, self.browser_max_start() as isize)
+                                as usize
+                        } else {
+                            scroll(self.start, self.lib.files.len())
+                        };
                         self.plan()
                     }
                 } else if key & 8 != 0 {
@@ -4463,6 +6265,7 @@ unsafe fn serve_api_calls(
 ) -> bool {
     let mut redraw = false;
     while let Ok(call) = server.try_recv() {
+        view.sync_view_metrics();
         if call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
             continue;
         }
@@ -4478,17 +6281,9 @@ unsafe fn draw_view(renderer: &mut Renderer, view: &mut View) -> Result<()> {
     if view.hwnd.is_invalid() || !IsWindow(view.hwnd).as_bool() {
         return Ok(());
     }
-    let mut r = RECT::default();
-    GetClientRect(view.hwnd, &mut r)?;
-    if r.right <= 0 || r.bottom <= 0 {
+    if !view.sync_view_metrics() {
         return Ok(());
     }
-    if view.w != r.right {
-        view.w = r.right;
-        view.plan();
-        view.sync_blender_tooltip();
-    }
-    view.h = r.bottom;
     let item = view.lib.get(view.idx);
     let skin = if view.rig_mode && !view.pair {
         match &view.rig_state {
@@ -4500,7 +6295,9 @@ unsafe fn draw_view(renderer: &mut Renderer, view: &mut View) -> Result<()> {
     } else {
         None
     };
-    let scene = if view.pair {
+    let scene = if view.browser {
+        None
+    } else if view.pair {
         match &view.pair_state {
             PairState::Ready(ready) => Some(match view.pair_side {
                 PairSide::Source => &ready.source,
@@ -4521,6 +6318,11 @@ unsafe fn draw_view(renderer: &mut Renderer, view: &mut View) -> Result<()> {
         (view.w as _, view.h as _),
         scene,
         skin,
+        if view.pair {
+            None
+        } else {
+            view.material_variant
+        },
         cam,
         view.textures,
         view.edges,
@@ -4568,6 +6370,12 @@ pub unsafe fn run(
         start: 0,
         direction: 1,
         panel: false,
+        browser: false,
+        browser_state: Browser::default(),
+        browser_edit: None,
+        browser_status: String::new(),
+        browser_dpi: 96,
+        browser_font: CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, w!("Segoe UI")),
         hover: (-1, -1),
         full: false,
         edges: saved.edges,
@@ -4615,6 +6423,12 @@ pub unsafe fn run(
         rig_last_tick: None,
         rig_scrubbing: false,
         rig_message: None,
+        gif_job: None,
+        gif_base_camera: false,
+        gif_status: String::new(),
+        material_variant: None,
+        variant_open: false,
+        variant_scroll: 0,
         blender_tip: blender::Tooltip::new(hwnd, Lang::current().open_in_blender(), blender_rect()),
     };
     if !headless {
@@ -4636,6 +6450,7 @@ pub unsafe fn run(
             let _ = AttachThreadInput(thread, fg_thread, false);
         }
     }
+    view.sync_view_metrics();
     if let Some(path) = path {
         view.folder(path);
     }
@@ -4700,6 +6515,9 @@ pub unsafe fn run(
         let _ = job.rx.recv();
     }
     let _ = DeleteObject(view.font);
+    if !view.browser_font.is_invalid() {
+        let _ = DeleteObject(view.browser_font);
+    }
     Ok(())
 }
 
@@ -5000,6 +6818,35 @@ mod pair_tests {
             ..cam
         };
         assert!(tile_overlay_rect(region, view, cam, view, rotated).is_none());
+    }
+
+    #[test]
+    fn selection_camera_preserves_orientation_and_resets_fit_only() {
+        let initial = Camera::default();
+        assert_eq!(
+            initial,
+            Camera {
+                yaw: 0.46,
+                pitch: 0.29,
+                zoom: 1.,
+                x: 0.,
+                y: 0.
+            }
+        );
+        assert_eq!(selection_camera(initial), initial);
+        let previous = Camera {
+            yaw: (-144f32).to_radians(),
+            pitch: 23f32.to_radians(),
+            zoom: 2.7,
+            x: 0.35,
+            y: -0.4,
+        };
+        let next = selection_camera(previous);
+        assert_eq!(next.yaw, previous.yaw);
+        assert_eq!(next.pitch, previous.pitch);
+        assert_eq!(next.zoom, 1.);
+        assert_eq!((next.x, next.y), (0., 0.));
+        assert_eq!(Camera::default(), initial);
     }
 
     #[test]

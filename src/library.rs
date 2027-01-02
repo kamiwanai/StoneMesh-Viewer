@@ -32,7 +32,7 @@ impl Cached {
         Self { loaded, bytes }
     }
 }
-fn natural(mut a: &str, mut b: &str) -> Ordering {
+pub(crate) fn natural(mut a: &str, mut b: &str) -> Ordering {
     while !a.is_empty() && !b.is_empty() {
         if a.as_bytes()[0].is_ascii_digit() && b.as_bytes()[0].is_ascii_digit() {
             let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
@@ -405,7 +405,8 @@ impl Library {
             }
         }
     }
-    pub fn plan(&mut self, current: usize, dir: isize, visible: std::ops::Range<usize>) {
+    pub fn plan(&mut self, current: usize, dir: isize, visible: impl IntoIterator<Item = usize>) {
+        let visible: Vec<_> = visible.into_iter().collect();
         self.queue.clear();
         self.stats = CacheStats::default();
         let n = self.files.len();
@@ -449,7 +450,11 @@ impl Library {
         // Build visible previews before speculative full loads. If a visible model
         // is also in the prefetch range, decode it only once.
         let mut strip = Vec::new();
-        for i in visible.take_while(|i| *i < n).filter(|i| !near.contains(i)) {
+        for i in visible
+            .into_iter()
+            .filter(|i| *i < n)
+            .filter(|i| !near.contains(i))
+        {
             if self.thumbs.contains_key(&i) {
                 lookups.thumb_cached += 1;
                 self.touch_thumb(i);
@@ -525,24 +530,44 @@ impl Library {
             });
         }
     }
+    fn store_thumb_result(&mut self, idx: usize, thumb: Vec<u32>) {
+        // Never replace a successful preview with a failed/empty one.
+        if thumb.is_empty() && self.thumbs.get(&idx).is_some_and(|v| !v.is_empty()) {
+            return;
+        }
+        self.store_thumb(idx, thumb);
+    }
     pub fn accept(&mut self, current: usize) -> Vec<(usize, f64, bool)> {
         let mut done = vec![];
         while let Ok(c) = self.rx.try_recv() {
-            self.workers[c.worker].busy = None;
-            if c.task.cancel.load(Relaxed) {
+            let i = c.task.idx;
+            let owns_worker = matches!(
+                &self.workers[c.worker].busy,
+                Some((idx, full, token))
+                    if *idx == i && *full == c.task.full && Arc::ptr_eq(token, &c.task.cancel)
+            );
+            if !owns_worker {
+                // The slot now belongs to newer work; never free or apply this completion.
                 continue;
             }
-            let i = c.task.idx;
+            self.workers[c.worker].busy = None;
+            if c.task.cancel.load(Relaxed) || self.files.get(i) != Some(&c.task.path) {
+                continue;
+            }
             match c.result {
                 Ok((scene, thumb)) => {
-                    self.store_thumb(i, thumb);
+                    self.store_thumb_result(i, thumb);
                     if let Some(scene) = scene {
                         self.store_cache(i, Cached::new(Ok(scene)), current);
                     }
                 }
                 Err(error) => {
-                    self.store_thumb(i, Vec::new());
-                    self.store_cache(i, Cached::new(Err(error)), current);
+                    // A thumb-only parse/failure must not touch the scene cache, and
+                    // a full failure must never overwrite an already cached entry.
+                    if c.task.full && !self.cache.contains_key(&i) {
+                        self.store_cache(i, Cached::new(Err(error)), current);
+                    }
+                    self.store_thumb_result(i, Vec::new());
                 }
             }
             done.push((i, c.ms, c.task.full));
@@ -896,6 +921,7 @@ mod tests {
             full: true,
             cancel: Arc::new(AtomicBool::new(false)),
         };
+        lib.workers[0].busy = Some((task.idx, task.full, task.cancel.clone()));
         send.send(Completion {
             worker: 0,
             task,
@@ -913,6 +939,9 @@ mod tests {
         assert_eq!(lib.evictions, 1);
         lib.thumbs.clear();
         lib.thumb_order.clear();
+        lib.files = (0..300)
+            .map(|i| PathBuf::from(format!("{i}.obj")))
+            .collect();
         for i in 20..277 {
             let task = Task {
                 idx: i,
@@ -920,6 +949,7 @@ mod tests {
                 full: false,
                 cancel: Arc::new(AtomicBool::new(false)),
             };
+            lib.workers[0].busy = Some((task.idx, task.full, task.cancel.clone()));
             send.send(Completion {
                 worker: 0,
                 task,
@@ -1090,6 +1120,153 @@ mod tests {
         assert_eq!(lib.priority[0], usize::MAX % 40);
         lib.plan(40, -1, 0..0);
         assert_eq!(lib.priority[0], 0);
+    }
+    #[test]
+    fn stale_path_completion_is_ignored_and_worker_queue_progresses() {
+        let (mut lib, inbox, send) = harness();
+        lib.plan(0, 1, 0..4);
+        let (worker, task) = take(&inbox)
+            .into_iter()
+            .find(|(_, task)| task.idx == 0 && task.full)
+            .expect("current task dispatched");
+        lib.set_path(0, PathBuf::from("renamed.obj"));
+        lib.plan(0, 1, 0..4);
+        let old_token = task.cancel.clone();
+        let mut next = take(&inbox);
+        // Even if cancellation were missed, the old path must reject the completion.
+        task.cancel.store(false, Relaxed);
+        send.send(Completion {
+            worker,
+            task,
+            result: Ok((None, vec![9])),
+            ms: 0.,
+        })
+        .unwrap();
+        assert!(lib.accept(0).is_empty());
+        assert!(lib.thumbs.is_empty());
+        assert!(lib.cache.is_empty());
+        assert!(!matches!(
+            &lib.workers[worker].busy,
+            Some((_, _, token)) if Arc::ptr_eq(token, &old_token)
+        ));
+        next.extend(take(&inbox));
+        assert!(
+            next.iter().any(|(_, task)| {
+                task.idx == 0 && task.full && task.path == PathBuf::from("renamed.obj")
+            }),
+            "worker queue must dispatch the renamed path after a stale completion"
+        );
+    }
+    #[test]
+    fn stale_completion_cannot_clear_a_different_active_worker() {
+        let (mut lib, _inbox, send) = harness();
+        let old = Task {
+            idx: 0,
+            path: PathBuf::from("0.obj"),
+            full: true,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let active_token = Arc::new(AtomicBool::new(false));
+        lib.workers[0].busy = Some((1, true, active_token.clone()));
+        send.send(Completion {
+            worker: 0,
+            task: old,
+            result: Ok((None, vec![3])),
+            ms: 0.,
+        })
+        .unwrap();
+        assert!(lib.accept(0).is_empty());
+        assert!(Arc::ptr_eq(
+            &lib.workers[0].busy.as_ref().unwrap().2,
+            &active_token
+        ));
+        assert!(lib.thumbs.is_empty());
+    }
+    #[test]
+    fn thumbnail_only_failure_keeps_cache_and_good_thumbnail() {
+        let (mut lib, _inbox, send) = harness();
+        lib.store_thumb(5, vec![7]);
+        let token = Arc::new(AtomicBool::new(false));
+        lib.workers[0].busy = Some((5, false, token.clone()));
+        send.send(Completion {
+            worker: 0,
+            task: Task {
+                idx: 5,
+                path: PathBuf::from("5.obj"),
+                full: false,
+                cancel: token,
+            },
+            result: Err("thumb failed".into()),
+            ms: 0.,
+        })
+        .unwrap();
+        assert_eq!(lib.accept(5).len(), 1);
+        assert_eq!(lib.thumbs.get(&5), Some(&vec![7]));
+        assert!(!lib.cache.contains_key(&5));
+
+        let token = Arc::new(AtomicBool::new(false));
+        lib.workers[0].busy = Some((6, false, token.clone()));
+        send.send(Completion {
+            worker: 0,
+            task: Task {
+                idx: 6,
+                path: PathBuf::from("6.obj"),
+                full: false,
+                cancel: token,
+            },
+            result: Err("thumb failed".into()),
+            ms: 0.,
+        })
+        .unwrap();
+        assert_eq!(lib.accept(6).len(), 1);
+        assert!(!lib.cache.contains_key(&6));
+        assert_eq!(lib.thumbs.get(&6), Some(&Vec::new()));
+
+        lib.store_thumb(7, vec![8]);
+        let token = Arc::new(AtomicBool::new(false));
+        lib.workers[0].busy = Some((7, true, token.clone()));
+        send.send(Completion {
+            worker: 0,
+            task: Task {
+                idx: 7,
+                path: PathBuf::from("7.obj"),
+                full: true,
+                cancel: token,
+            },
+            result: Err("full failed".into()),
+            ms: 0.,
+        })
+        .unwrap();
+        assert_eq!(lib.accept(7).len(), 1);
+        assert_eq!(lib.thumbs.get(&7), Some(&vec![8]));
+        assert_eq!(
+            lib.get(7)
+                .and_then(|result| result.as_ref().err().map(String::as_str)),
+            Some("full failed")
+        );
+
+        lib.cache.insert(8, Cached::new(Err("existing".into())));
+        let token = Arc::new(AtomicBool::new(false));
+        lib.workers[0].busy = Some((8, true, token.clone()));
+        send.send(Completion {
+            worker: 0,
+            task: Task {
+                idx: 8,
+                path: PathBuf::from("8.obj"),
+                full: true,
+                cancel: token,
+            },
+            result: Err("late error".into()),
+            ms: 0.,
+        })
+        .unwrap();
+        assert_eq!(lib.accept(8).len(), 1);
+        assert_eq!(
+            lib.get(8)
+                .and_then(|result| result.as_ref().err().map(String::as_str)),
+            Some("existing"),
+            "late full failure must not replace existing cached data"
+        );
     }
     #[test]
     fn thumbnails_refresh_lru_on_reuse_and_replacement() {

@@ -1,6 +1,9 @@
 use crate::{
     i18n::{tr, tr_owned},
-    model::{self, AlphaMode, Image, Model, ModelMeta, Part, Vertex, WrapMode, MAX_VERTICES},
+    model::{
+        self, AlphaMode, Image, MaterialStyle, MaterialVariant, Model, ModelMeta, Part, Vertex,
+        WrapMode, MAX_VERTICES,
+    },
 };
 use gltf::json;
 use gltf::json::accessor::{ComponentType, Type as AccessorType};
@@ -8,10 +11,15 @@ use gltf::json::material::AlphaMode as GltfAlphaMode;
 use gltf::json::validation::Checked;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+#[path = "meshopt_decode.rs"]
+mod meshopt_decode;
 
 const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
 const MAX_DEPTH: usize = 128;
 const MAX_NODE_VISITS: usize = 1_000_000;
+const MAX_VARIANTS: usize = 64;
+// Bound optional extra UV geometry; variants sharing material UVs do not duplicate vertices.
+pub(crate) const MAX_VARIANT_UVS: usize = 2_000_000;
 
 pub(crate) type World = [[f32; 4]; 4];
 
@@ -40,6 +48,145 @@ pub(crate) struct MatInfo {
     pub(crate) wrap_t: WrapMode,
 }
 
+impl MatInfo {
+    pub(crate) fn style(self) -> MaterialStyle {
+        MaterialStyle {
+            color: self.color,
+            texture: self.texture,
+            alpha_mode: self.alpha_mode,
+            alpha_cutoff: self.alpha_cutoff,
+            alpha_factor: self.alpha_factor,
+            wrap_s: self.wrap_s,
+            wrap_t: self.wrap_t,
+        }
+    }
+}
+
+pub(crate) fn variant_names(root: &json::Root) -> Vec<String> {
+    root.extensions
+        .as_ref()
+        .and_then(|e| e.khr_materials_variants.as_ref())
+        .map(|e| {
+            e.variants
+                .iter()
+                .take(MAX_VARIANTS)
+                .enumerate()
+                .map(|(i, v)| {
+                    let name: String = v
+                        .name
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(120)
+                        .collect();
+                    if name.trim().is_empty() {
+                        format!("Variant {}", i + 1)
+                    } else {
+                        name
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn variant_mappings(
+    root: &json::Root,
+    primitive: &json::mesh::Primitive,
+) -> Vec<(usize, Vec<usize>)> {
+    let count = root
+        .extensions
+        .as_ref()
+        .and_then(|e| e.khr_materials_variants.as_ref())
+        .map_or(0, |e| e.variants.len().min(MAX_VARIANTS));
+    let Some(ext) = primitive
+        .extensions
+        .as_ref()
+        .and_then(|e| e.khr_materials_variants.as_ref())
+    else {
+        return Vec::new();
+    };
+    // A conflicting duplicate (invalid glTF) falls back to original rather than arbitrarily selecting one.
+    let mut by_variant = std::collections::BTreeMap::<usize, Option<usize>>::new();
+    for mapping in &ext.mappings {
+        let material = mapping.material as usize;
+        if material >= root.materials.len() {
+            continue;
+        }
+        for &id in &mapping.variants {
+            let id = id as usize;
+            if id >= count {
+                continue;
+            }
+            by_variant
+                .entry(id)
+                .and_modify(|previous| {
+                    if *previous != Some(material) {
+                        *previous = None;
+                    }
+                })
+                .or_insert(Some(material));
+        }
+    }
+    let mut grouped = std::collections::BTreeMap::<usize, Vec<usize>>::new();
+    for (id, material) in by_variant {
+        if let Some(material) = material {
+            grouped.entry(material).or_default().push(id);
+        }
+    }
+    grouped.into_iter().collect()
+}
+
+// The base loader already bakes the selected TEXCOORD and KHR_texture_transform.
+// Only allocate alternate UVs when the texture actually needs different coordinates.
+pub(crate) fn variant_uvs(
+    root: &json::Root,
+    buffers: &[Result<Vec<u8>, String>],
+    primitive: &json::mesh::Primitive,
+    base: Option<MatInfo>,
+    alt: MatInfo,
+    count: usize,
+    budget: usize,
+) -> Result<Option<Vec<[f32; 2]>>, String> {
+    if alt.texture_state != TextureState::Available {
+        return Ok(None);
+    }
+    let index = primitive
+        .attributes
+        .iter()
+        .find_map(|(sem, idx)| match sem {
+            Checked::Valid(json::mesh::Semantic::TexCoords(set)) if *set == alt.uv_set => {
+                Some(idx.value())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| tr("Missing variant TEXCOORD", "Нет TEXCOORD варианта").to_owned())?;
+    if base.is_some_and(|b| b.uv_set == alt.uv_set && b.uv_transform == alt.uv_transform) {
+        return Ok(None);
+    }
+    if count > budget {
+        return Err(tr("Variant UV budget exceeded", "Превышен лимит UV варианта").into());
+    }
+    if accessor_count(root, index)? != count {
+        return Err(tr(
+            "Invalid variant UV count",
+            "Некорректное количество UV варианта",
+        )
+        .into());
+    }
+    let mut points = read_uv(root, buffers, index)?;
+    if let Some(transform) = alt.uv_transform {
+        for (i, p) in points.iter_mut().enumerate() {
+            if i % 16384 == 0 {
+                model::checkpoint()?;
+            }
+            *p = model::apply_uv_affine(*p, transform);
+        }
+    }
+    if points.len() != count || points.iter().any(|p| !p.iter().all(|v| v.is_finite())) {
+        return Err(tr("Invalid variant UV data", "Некорректные UV варианта").into());
+    }
+    Ok(Some(points))
+}
 /// Resolves the existing material/image rules for the on-demand rig skin path
 /// without loading static geometry.
 pub(crate) fn resolve_rig_materials(
@@ -57,6 +204,7 @@ pub(crate) fn resolve_rig_materials(
         image_cache: HashMap::new(),
         image_bytes: 0,
         total_vertices: 0,
+        variant_uv_count: 0,
         node_visits: 0,
     };
     let mut materials = Vec::with_capacity(root.materials.len());
@@ -128,6 +276,7 @@ struct Loader<'a> {
     image_cache: HashMap<usize, Option<usize>>,
     image_bytes: usize,
     total_vertices: usize,
+    variant_uv_count: usize,
     node_visits: usize,
 }
 
@@ -141,7 +290,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
     if root.buffers.len() > 2048 {
         return Err(tr("Too many buffers", "Слишком много буферов").into());
     }
-    let buffers = load_buffers(root, gltf.blob.as_deref(), parent);
+    let buffers = load_buffers(root, gltf.blob.as_deref(), parent)?;
     model::checkpoint()?;
     let meta = collect_meta(root, parent);
     let mut loader = Loader {
@@ -158,6 +307,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
         image_cache: HashMap::new(),
         image_bytes: 0,
         total_vertices: 0,
+        variant_uv_count: 0,
         node_visits: 0,
     };
     loader.traverse()?;
@@ -166,6 +316,7 @@ pub fn load(data: &[u8], parent: &Path) -> Result<Model, String> {
 
 fn collect_meta(root: &json::Root, parent: &Path) -> ModelMeta {
     let mut meta = ModelMeta::default();
+    meta.material_variants = variant_names(root);
     for material in &root.materials {
         if let Some(name) = material.name.as_deref() {
             model::push_unique(&mut meta.material_names, name);
@@ -178,10 +329,10 @@ fn collect_meta(root: &json::Root, parent: &Path) -> ModelMeta {
             .or_else(|| image.uri.clone())
             .unwrap_or_else(|| format!("embedded_{}", index + 1));
         if image.buffer_view.is_some()
-            || image
-                .uri
-                .as_deref()
-                .is_some_and(|uri| uri.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")))
+            || image.uri.as_deref().is_some_and(|uri| {
+                uri.get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+            })
         {
             model::record_texture(&mut meta, &name, "embedded", None);
         } else if let Some(uri) = image.uri.as_deref() {
@@ -263,14 +414,21 @@ pub(crate) fn load_buffers(
     root: &json::Root,
     blob: Option<&[u8]>,
     parent: &Path,
-) -> Vec<Result<Vec<u8>, String>> {
-    let mut remaining = MAX_TOTAL_BYTES;
+) -> Result<Vec<Result<Vec<u8>, String>>, String> {
+    let plan = meshopt_decode::plan(root, blob.is_some(), MAX_TOTAL_BYTES, model::checkpoint)?;
+    let mut remaining = MAX_TOTAL_BYTES - plan.as_ref().map_or(0, |p| p.scratch_bytes());
     let mut out = Vec::with_capacity(root.buffers.len());
-    for buffer in &root.buffers {
+    for (index, buffer) in root.buffers.iter().enumerate() {
         if model::checkpoint().is_err() {
             break;
         }
-        match load_buffer(buffer, blob, parent, remaining) {
+        let result = match plan.as_ref().filter(|p| p.is_fallback(index)) {
+            Some(p) => usize::try_from(buffer.byte_length.0)
+                .map_err(|_| "Invalid fallback buffer size".to_string())
+                .and_then(|len| p.allocate_fallback(len, remaining)),
+            None => load_buffer(buffer, blob, parent, remaining),
+        };
+        match result {
             Ok((data, used)) => match remaining.checked_sub(used) {
                 Some(left) => {
                     remaining = left;
@@ -285,7 +443,10 @@ pub(crate) fn load_buffers(
             Err(e) => out.push(Err(e)),
         }
     }
-    out
+    if let Some(plan) = plan {
+        plan.decode(&mut out, model::checkpoint)?;
+    }
+    Ok(out)
 }
 
 fn load_buffer(
@@ -544,11 +705,70 @@ impl<'a> Loader<'a> {
             tris,
             out_verts,
         )?;
+        let mut variants = Vec::new();
+        for (material, ids) in variant_mappings(self.root, prim) {
+            if Some(material) == mat_key {
+                continue;
+            }
+            model::checkpoint()?;
+            let alt = self.resolve_material(Some(material))?;
+            let changed_uv = match variant_uvs(
+                self.root,
+                self.buffers,
+                prim,
+                Some(mat),
+                alt,
+                pos_count,
+                if out_verts <= MAX_VARIANT_UVS.saturating_sub(self.variant_uv_count) {
+                    MAX_VARIANT_UVS.saturating_sub(self.variant_uv_count)
+                } else {
+                    0
+                },
+            ) {
+                Ok(uv) => uv,
+                Err(_) => {
+                    model::checkpoint()?;
+                    continue;
+                }
+            };
+            let expanded = if let Some(uv) = changed_uv {
+                if out_verts > MAX_VARIANT_UVS.saturating_sub(self.variant_uv_count) {
+                    continue;
+                }
+                let mut out = Vec::with_capacity(out_verts);
+                for t in 0..tris {
+                    if t % 4096 == 0 {
+                        model::checkpoint()?;
+                    }
+                    for i in triangle_sources(kind, t) {
+                        let src = indices.as_ref().map_or(i, |values| values[i] as usize);
+                        out.push(uv[src]);
+                    }
+                }
+                self.variant_uv_count += out_verts;
+                Some(out)
+            } else {
+                None
+            };
+            variants.push(MaterialVariant {
+                ids,
+                style: alt.style(),
+                uvs: expanded,
+            });
+        }
         let part_key = (mat_key, skinned);
-        let part_index = match self.part_map.get(&part_key) {
-            Some(&i) => i,
+        // Keep mapped primitives separate: merging with an unrelated primitive of the
+        // same default material would wrongly switch both when a variant is selected.
+        let existing = if variants.is_empty() {
+            self.part_map.get(&part_key).copied()
+        } else {
+            None
+        };
+        let part_index = match existing {
+            Some(i) => i,
             None => {
                 let i = self.model.parts.len();
+                let mapped = !variants.is_empty();
                 self.model.parts.push(Part {
                     vertices: Vec::new(),
                     skinned,
@@ -559,8 +779,11 @@ impl<'a> Loader<'a> {
                     alpha_factor: mat.alpha_factor,
                     wrap_s: mat.wrap_s,
                     wrap_t: mat.wrap_t,
+                    variants,
                 });
-                self.part_map.insert(part_key, i);
+                if !mapped {
+                    self.part_map.insert(part_key, i);
+                }
                 i
             }
         };
@@ -1077,6 +1300,20 @@ pub(crate) fn read_indices(
     Ok(out)
 }
 
+fn triangle_sources(kind: Kind, t: usize) -> [usize; 3] {
+    match kind {
+        Kind::Triangles => [t * 3, t * 3 + 1, t * 3 + 2],
+        Kind::Strip => {
+            if t % 2 == 0 {
+                [t, t + 1, t + 2]
+            } else {
+                [t + 1, t, t + 2]
+            }
+        }
+        Kind::Fan => [0, t + 1, t + 2],
+    }
+}
+
 fn build_vertices(
     kind: Kind,
     positions: &[[f32; 3]],
@@ -1093,17 +1330,7 @@ fn build_vertices(
         if t % 4096 == 0 {
             model::checkpoint()?;
         }
-        let sources: [usize; 3] = match kind {
-            Kind::Triangles => [t * 3, t * 3 + 1, t * 3 + 2],
-            Kind::Strip => {
-                if t % 2 == 0 {
-                    [t, t + 1, t + 2]
-                } else {
-                    [t + 1, t, t + 2]
-                }
-            }
-            Kind::Fan => [0, t + 1, t + 2],
-        };
+        let sources = triangle_sources(kind, t);
         for i in sources {
             let src = match indices {
                 Some(values) => *values.get(i).ok_or_else(|| {
@@ -1470,6 +1697,51 @@ mod tests {
         out
     }
 
+    #[test]
+    fn material_variants_are_per_primitive_and_keep_original_with_invalid_mappings() {
+        let json = r#"{
+          "asset":{"version":"2.0"},"extensionsUsed":["KHR_materials_variants","KHR_texture_transform"],
+          "extensions":{"KHR_materials_variants":{"variants":[{"name":"Alternate"},{"name":"Conflict"},{"name":"No mapping"}]}},
+          "scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],
+          "meshes":[{"primitives":[
+            {"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0,
+             "extensions":{"KHR_materials_variants":{"mappings":[{"material":1,"variants":[0,1,99]},{"material":2,"variants":[1]},{"material":99,"variants":[2]}]}}},
+            {"attributes":{"POSITION":0,"TEXCOORD_0":1},"indices":2,"material":0}]}],
+          "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]}},
+                       {"pbrMetallicRoughness":{"baseColorFactor":[0,1,0,1],"baseColorTexture":{"index":0,"extensions":{"KHR_texture_transform":{"offset":[0.125,0.25]}}}}},
+                       {"pbrMetallicRoughness":{"baseColorFactor":[0,0,1,1]}}],
+          "images":[{"uri":"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR42mP8z8AABYAB/54J1X4AAAAASUVORK5CYII="}],
+          "textures":[{"source":0}],
+          "buffers":[{"byteLength":66}],"bufferViews":[
+          {"buffer":0,"byteOffset":0,"byteLength":36},
+          {"buffer":0,"byteOffset":36,"byteLength":24},
+          {"buffer":0,"byteOffset":60,"byteLength":6}],
+          "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                       {"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},
+                       {"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}]
+        }"#;
+        let model = load(&make_glb(json, &triangle_buffer()), Path::new(".")).unwrap();
+        assert_eq!(model.triangles, 2);
+        assert_eq!(
+            model.meta.material_variants,
+            ["Alternate", "Conflict", "No mapping"]
+        );
+        assert_eq!(
+            model.parts.len(),
+            2,
+            "mapped and unmapped primitives must not be merged"
+        );
+        assert_eq!(model.parts[0].color, [1., 0., 0.]);
+        assert_eq!(model.parts[1].color, [1., 0., 0.]);
+        let variant = &model.parts[0].variants[0];
+        assert_eq!(model.parts[0].variants.len(), 1);
+        assert_eq!(variant.ids, [0]);
+        assert_eq!(variant.style.color, [0., 1., 0.]);
+        assert!(variant.style.texture.is_some());
+        assert_eq!(model.parts[0].vertices[0].uv, [0.25, 0.75]);
+        assert_eq!(variant.uvs.as_ref().unwrap()[0], [0.375, 1.0]);
+        assert!(model.parts[1].variants.is_empty());
+    }
     #[test]
     fn external_percent_encoded_buffer_world_transform_and_counts() {
         let dir = tmp_dir("external");

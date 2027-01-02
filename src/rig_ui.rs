@@ -285,6 +285,9 @@ pub struct RigLayout {
     pub next: Rect,
     pub play: Rect,
     pub timeline: Rect,
+    pub gif: Rect,
+    pub gif_base: Rect,
+    pub gif_status: Rect,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,10 +298,13 @@ pub enum RigHit {
     NextClip,
     PlayPause,
     Timeline,
+    ExportGif,
+    GifBase,
 }
 
 pub fn layout(w: i32, h: i32, line_count: usize) -> RigLayout {
-    let bar_top = (h - 67).max(42);
+    // Leave the GIF row above the existing bottom model statistics.
+    let bar_top = (h - 99).max(42);
     let panel = Rect {
         left: 10,
         top: 42,
@@ -343,6 +349,28 @@ pub fn layout(w: i32, h: i32, line_count: usize) -> RigLayout {
         width: (right - timeline_left).max(0),
         height: 14,
     };
+    let gif_top = bar.bottom() + 2;
+    let gif_h = (h - 28 - gif_top).clamp(0, 26);
+    let gif = Rect {
+        left,
+        top: gif_top,
+        width: ((right - left) / 2).clamp(0, 116),
+        height: gif_h,
+    };
+    let base_left = (gif.right() + 4).min(right);
+    let gif_base = Rect {
+        left: base_left,
+        top: gif_top,
+        width: (right - base_left).clamp(0, 180),
+        height: gif_h,
+    };
+    let status_left = (gif_base.right() + 4).min(right);
+    let gif_status = Rect {
+        left: status_left,
+        top: gif_top,
+        width: (right - status_left).max(0),
+        height: gif_h,
+    };
     RigLayout {
         panel,
         bar,
@@ -350,6 +378,9 @@ pub fn layout(w: i32, h: i32, line_count: usize) -> RigLayout {
         next,
         play,
         timeline,
+        gif,
+        gif_base,
+        gif_status,
     }
 }
 
@@ -365,6 +396,12 @@ pub fn hit_test(layout: &RigLayout, x: i32, y: i32) -> RigHit {
     }
     if layout.timeline.width > 0 && layout.timeline.contains(x, y) {
         return RigHit::Timeline;
+    }
+    if layout.gif.contains(x, y) {
+        return RigHit::ExportGif;
+    }
+    if layout.gif_base.contains(x, y) {
+        return RigHit::GifBase;
     }
     if layout.panel.contains(x, y) {
         return RigHit::Panel;
@@ -554,14 +591,33 @@ mod tests {
         for w in [320, 480, 800, 1000, 1440] {
             for h in [360, 700, 1080] {
                 let l = layout(w, h, 8);
-                for r in [l.bar, l.prev, l.next, l.play, l.timeline, l.panel] {
+                for r in [
+                    l.bar,
+                    l.prev,
+                    l.next,
+                    l.play,
+                    l.timeline,
+                    l.panel,
+                    l.gif,
+                    l.gif_base,
+                    l.gif_status,
+                ] {
                     assert!(r.left >= 0 && r.right() <= w, "w={w} h={h} {r:?}");
                     assert!(r.top >= 0 && r.bottom() <= h, "w={w} h={h} {r:?}");
                 }
                 assert!(l.play.width > 0 && l.prev.width > 0 && l.next.width > 0);
                 assert!(l.timeline.width > 0);
                 assert!(l.panel.bottom() <= l.bar.top - 24);
-                let buttons = [l.play, l.prev, l.next, l.timeline];
+                assert!(l.gif.bottom() <= h - 28);
+                let buttons = [
+                    l.play,
+                    l.prev,
+                    l.next,
+                    l.timeline,
+                    l.gif,
+                    l.gif_base,
+                    l.gif_status,
+                ];
                 for (i, a) in buttons.iter().enumerate() {
                     for b in buttons.iter().skip(i + 1) {
                         assert!(
@@ -592,6 +648,14 @@ mod tests {
                 assert_eq!(
                     hit_test(&l, l.panel.left + 1, l.panel.top + 1),
                     RigHit::Panel
+                );
+                assert_eq!(
+                    hit_test(&l, l.gif.left + 1, l.gif.top + 1),
+                    RigHit::ExportGif
+                );
+                assert_eq!(
+                    hit_test(&l, l.gif_base.left + 1, l.gif_base.top + 1),
+                    RigHit::GifBase
                 );
                 assert_eq!(hit_test(&l, w - 1, h - 1), RigHit::None);
             }

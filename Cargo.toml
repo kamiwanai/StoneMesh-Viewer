@@ -1,6 +1,6 @@
 [package]
 name = "stonemesh-viewer"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 [[bin]]
 name = "StoneMeshViewer"
@@ -12,9 +12,11 @@ path = "mcp/src/main.rs"
 
 [dependencies]
 windows-core = "=0.58.0"
+meshoptimizer-rs = { version = "=0.2.21", default-features = false, features = ["std"] }
 image-webp = { version = "=0.2.5", default-features = false }
+gif = "=0.13.3"
 fbx-rs = { version = "=0.1.4", default-features = false }
-gltf = { version = "=1.4.1", default-features = false, features = ["utils","KHR_texture_transform","extensions","names"] }
+gltf = { version = "=1.4.1", default-features = false, features = ["utils","KHR_texture_transform","KHR_materials_variants","extensions","names"] }
 windows = { version = "=0.58.0", features = [
 "Win32_Foundation","Win32_System_Com","Win32_System_Com_StructuredStorage","Win32_System_LibraryLoader","Win32_System_Threading","Win32_Globalization",
 "Win32_Storage_FileSystem","Win32_System_DataExchange","Win32_System_Memory",

@@ -43,7 +43,7 @@ const LANG_W: i32 = 176;
 const LANG_GAP: i32 = 8;
 const HINT_Y: i32 = 602;
 const KEY_Y: i32 = 92;
-const KEY_H: i32 = 21;
+const KEY_H: i32 = 18;
 const RESET_Y: i32 = KEY_Y + KEY_H * SPECS.len() as i32 + 8;
 const LANGS: [LangPref; 3] = [LangPref::System, LangPref::En, LangPref::Ru];
 

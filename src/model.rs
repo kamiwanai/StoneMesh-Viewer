@@ -100,6 +100,23 @@ pub fn apply_uv_affine(uv: [f32; 2], m: [[f32; 3]; 2]) -> [f32; 2] {
         m[1][0] * uv[0] + m[1][1] * uv[1] + m[1][2],
     ]
 }
+#[derive(Clone, Copy, Debug)]
+pub struct MaterialStyle {
+    pub color: [f32; 3],
+    pub texture: Option<usize>,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub alpha_factor: f32,
+    pub wrap_s: WrapMode,
+    pub wrap_t: WrapMode,
+}
+#[derive(Debug)]
+pub struct MaterialVariant {
+    pub ids: Vec<usize>,
+    pub style: MaterialStyle,
+    /// Optional UV override, expanded per triangle for a static batch or per source vertex for skin.
+    pub uvs: Option<Vec<[f32; 2]>>,
+}
 #[derive(Debug)]
 pub struct Part {
     pub vertices: Vec<Vertex>,
@@ -112,6 +129,7 @@ pub struct Part {
     pub alpha_factor: f32,
     pub wrap_s: WrapMode,
     pub wrap_t: WrapMode,
+    pub variants: Vec<MaterialVariant>,
 }
 impl Default for Part {
     fn default() -> Self {
@@ -125,6 +143,7 @@ impl Default for Part {
             alpha_factor: 1.0,
             wrap_s: WrapMode::Repeat,
             wrap_t: WrapMode::Repeat,
+            variants: Vec::new(),
         }
     }
 }
@@ -142,6 +161,7 @@ pub struct TextureInfo {
 #[derive(Debug, Clone, Default)]
 pub struct ModelMeta {
     pub material_names: Vec<String>,
+    pub material_variants: Vec<String>,
     pub textures: Vec<TextureInfo>,
     pub missing_textures: Vec<String>,
     pub has_uvs: bool,
@@ -192,8 +212,7 @@ pub fn is_lod_name(name: &str) -> bool {
     let mut from = 0;
     while let Some(pos) = lower[from..].find("lod") {
         let start = from + pos;
-        let before_ok = start == 0
-            || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
+        let before_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
         let after = lower.as_bytes().get(start + 3).copied();
         let after_ok = match after {
             None => true,

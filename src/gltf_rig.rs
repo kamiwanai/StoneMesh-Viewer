@@ -8,7 +8,8 @@
 use crate::{
     gltf_loader::{
         accessor_count, accessor_info, load_buffers, node_matrix, parse, read_attribute,
-        read_indices, resolve_rig_materials, MatInfo, TextureState,
+        read_indices, resolve_rig_materials, variant_mappings, variant_uvs, MatInfo, TextureState,
+        MAX_VARIANT_UVS,
     },
     i18n::{tr, tr_owned},
     model,
@@ -55,21 +56,13 @@ fn read_f32_vec<const N: usize>(
     read_attribute::<N>(root, buffers, index, expected, label)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct SkinMaterial {
-    pub color: [f32; 3],
-    pub texture: Option<usize>,
-    pub alpha_mode: model::AlphaMode,
-    pub alpha_cutoff: f32,
-    pub alpha_factor: f32,
-    pub wrap_s: model::WrapMode,
-    pub wrap_t: model::WrapMode,
-}
+pub type SkinMaterial = model::MaterialStyle;
 
 pub struct SkinAssets {
     /// Aligned with the glTF `materials` array indexes.
     pub materials: Vec<SkinMaterial>,
     pub images: Vec<model::Image>,
+    pub mesh_variants: Vec<Vec<model::MaterialVariant>>,
 }
 
 pub struct RigWithSkin {
@@ -102,14 +95,14 @@ pub fn load_gltf_rig_with_skin(data: &[u8], parent: &Path) -> Result<RigWithSkin
     if root.animations.len() > rig::MAX_CLIPS {
         return Err(loc("Too many animations", "Слишком много анимаций"));
     }
-    let buffers = load_buffers(root, gltf.blob.as_deref(), parent);
+    let buffers = load_buffers(root, gltf.blob.as_deref(), parent)?;
     model::checkpoint()?;
     let (material_infos, images) = resolve_rig_materials(root, &buffers, parent)?;
     model::checkpoint()?;
     let nodes = parse_nodes(root)?;
     let skins = parse_skins(root, &buffers)?;
     let clips = parse_clips(root, &buffers)?;
-    let meshes = parse_meshes(root, &buffers, &skins, &material_infos)?;
+    let (meshes, mesh_variants) = parse_meshes(root, &buffers, &skins, &material_infos)?;
     model::checkpoint()?;
     let rig = Rig::new_checked(nodes, skins, clips, meshes, || {
         model::checkpoint().map_err(|_| rig::RigError::Cancelled)
@@ -135,7 +128,11 @@ pub fn load_gltf_rig_with_skin(data: &[u8], parent: &Path) -> Result<RigWithSkin
         .collect();
     Ok(RigWithSkin {
         rig,
-        skin: SkinAssets { materials, images },
+        skin: SkinAssets {
+            materials,
+            images,
+            mesh_variants,
+        },
     })
 }
 
@@ -466,8 +463,10 @@ fn parse_meshes(
     buffers: &[Result<Vec<u8>, String>],
     skins: &[Skin],
     materials: &[MatInfo],
-) -> Result<Vec<SkinnedMesh>, String> {
+) -> Result<(Vec<SkinnedMesh>, Vec<Vec<model::MaterialVariant>>), String> {
     let mut meshes = Vec::new();
+    let mut mesh_variants = Vec::new();
+    let mut variant_uv_count = 0usize;
     let mut total_vertices = 0usize;
     let mut total_triangles = 0usize;
     for (node_index, node) in root.nodes.iter().enumerate() {
@@ -792,6 +791,41 @@ fn parse_meshes(
             };
             total_vertices += pos_count;
             total_triangles += tri_count;
+            let mut variants = Vec::new();
+            for (material_index, ids) in variant_mappings(root, primitive) {
+                if Some(material_index) == material {
+                    continue;
+                }
+                let alt = materials[material_index];
+                model::checkpoint()?;
+                let override_uv = match variant_uvs(
+                    root,
+                    buffers,
+                    primitive,
+                    mat.copied(),
+                    alt,
+                    pos_count,
+                    MAX_VARIANT_UVS.saturating_sub(variant_uv_count),
+                ) {
+                    Ok(uv) => uv,
+                    Err(_) => {
+                        model::checkpoint()?;
+                        continue;
+                    }
+                };
+                if override_uv.is_some() {
+                    if pos_count > MAX_VARIANT_UVS.saturating_sub(variant_uv_count) {
+                        continue;
+                    }
+                    variant_uv_count += pos_count;
+                }
+                variants.push(model::MaterialVariant {
+                    ids,
+                    style: alt.style(),
+                    uvs: override_uv,
+                });
+            }
+            mesh_variants.push(variants);
             meshes.push(SkinnedMesh {
                 name: mesh_name.clone(),
                 node: node_index,
@@ -805,5 +839,5 @@ fn parse_meshes(
             });
         }
     }
-    Ok(meshes)
+    Ok((meshes, mesh_variants))
 }
